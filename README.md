@@ -105,6 +105,10 @@ Press Ctrl+C to stop.
 
 Progress is saved after every game. iPhone and Android learn separately, in `runs/` and `runs_android/`. To start again from scratch, move that folder somewhere else.
 
+## Storage
+
+When `runs/` and `runs_android/` together pass 5 GB, training deletes `log.csv`, `miss.png` and `last.png` from old games, those with the fewest hits first, until the total is about 4.5 GB. The newest 20 and best 10 games keep their files. Nothing used for learning is deleted. Change `STORAGE_LIMIT` in `train.py` to alter the limit.
+
 ## Logs and troubleshooting
 
 Each game gets its own folder:

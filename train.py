@@ -15,6 +15,7 @@ import csv
 import json
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -24,6 +25,10 @@ STATE = pong.RUNS / "learner.json"
 HISTORY = pong.RUNS / "learner_history.jsonl"
 GAMES = pong.RUNS / "games.csv"
 POPULATION, ELITE, GAMES_EACH = 8, 3, 2
+STORAGE_LIMIT = 5 * 1024 ** 3               # for runs/ and runs_android/ together
+# only for looking into misses: nothing is ever learned from these
+DISPOSABLE = ("log.csv", "miss.png", "last.png")
+KEEP_NEWEST, KEEP_BEST = 20, 10             # games whose files are always kept
 # name: (starting spread, lowest, highest)
 SPACE = {"aim": (3, -15, 15), "left": (1.5, -6, 6), "right": (1.5, -6, 6), "top": (2, -8, 8),
          "floor": (3, -10, 10), "spread": (0.3, 0, 2.5), "deadband": (1.5, 0, 14),
@@ -145,6 +150,40 @@ def record(row):
         out.writerow(row)
 
 
+def prune(limit=STORAGE_LIMIT, folders=None):
+    """Once the saved runs pass the limit, delete the diagnostic files of the
+    least useful games: fewest hits first, then oldest. Everything that training
+    reads (landings, game list, learner) is kept. Returns the bytes freed."""
+    if folders is None:
+        here = Path(pong.__file__).resolve().parent
+        folders = [here / "runs", here / "runs_android"]
+    sizes = {p: p.stat().st_size for folder in folders for p in folder.rglob("*") if p.is_file()}
+    total = sum(sizes.values())
+    if total <= limit:
+        return 0
+    hits = {}
+    for folder in folders:
+        for listing in folder.glob("games*.csv"):
+            with listing.open() as f:
+                hits.update({folder / r["folder"]: int(r["hits"]) for r in csv.DictReader(f)})
+    games = {}                              # game folder -> its disposable files
+    for path in sizes:
+        if path.name in DISPOSABLE:
+            games.setdefault(path.parent, []).append(path)
+    age = {g: max(p.stat().st_mtime for p in files) for g, files in games.items()}
+    keep = set(sorted(games, key=age.get, reverse=True)[:KEEP_NEWEST])
+    keep |= set(sorted(games, key=lambda g: hits.get(g, 0), reverse=True)[:KEEP_BEST])
+    freed = 0
+    # go a little under the limit, so this doesn't run again after every game
+    for game in sorted(set(games) - keep, key=lambda g: (hits.get(g, 0), age[g])):
+        if total - freed <= 0.9 * limit:
+            break
+        for path in games[game]:
+            path.unlink(missing_ok=True)
+            freed += sizes[path]
+    return freed
+
+
 class Trainer(pong.App):
     def play(self):
         pong.RUNS.mkdir(exist_ok=True)
@@ -178,6 +217,9 @@ class Trainer(pong.App):
                     "reward": round(reward(result), 3), "counted": counted,
                     "model": learner.s["model"] is not None,
                     **{n: round(params[n], 2) for n in NAMES}})
+            freed = prune()
+            if freed:
+                print(f"Storage limit reached: freed {freed / 1024 ** 2:.0f} MB of old game files.")
             self.message = (f"Game {number}: {result['hits']} hits"
                             f"{' (picture froze)' if result['stalled'] else ''}. {note}")
             print(self.message)
