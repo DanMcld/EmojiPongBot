@@ -27,6 +27,9 @@ FRAMES, LANDINGS = "One game: frame by frame", "One game: landing predictions"
 CUSTOM = "CSV file you opened"
 CHARTS = ("Line", "Scatter", "Histogram")
 MISSING = ("ball_x", "ball_y", "paddle_x")      # logged as -1 when not seen
+# games*.csv columns that may already hold a game's length, in seconds
+DURATIONS = ("seconds", "duration", "duration_s", "elapsed")
+CUMULATIVE = ("cumulative_time", "cumulative_seconds", "cumulative_minutes")
 # dataset: (x axis, y axes, chart, rolling average)
 DEFAULT_VIEW = {
     GAMES: ("game", ["hits"], "Line", 16),
@@ -67,12 +70,51 @@ def game_rows(runs):
     return [row for path in sorted(runs.glob("games*.csv")) for row in read_csv(path)]
 
 
+def game_seconds(row, runs):
+    """How long one game lasted, from its row or else its log. NaN if unknown."""
+    for name in DURATIONS:
+        value = number(row.get(name))
+        if value is not None and math.isfinite(value) and value >= 0:
+            return value
+    log = runs / row["folder"] / "log.csv" if row.get("folder") else None
+    if not (log and log.is_file()):
+        return math.nan
+    times = [number(frame.get("time")) for frame in read_csv(log)]
+    times = [t for t in times if t is not None and math.isfinite(t)]
+    return max(times) - min(times) if times else math.nan
+
+
+def time_unit(seconds):
+    """The unit that keeps a total readable -> (name, seconds in one)."""
+    for name, size, least in (("days", 86400, 2 * 86400), ("hours", 3600, 2 * 3600),
+                              ("minutes", 60, 2 * 60)):
+        if seconds >= least:
+            return name, size
+    return "seconds", 1
+
+
+def training_time(rows, runs):
+    """Time columns for the games list: each game's length and the running total."""
+    lengths = [game_seconds(row, runs) for row in rows]
+    if all(math.isnan(s) for s in lengths):
+        return {}                   # a flat line at zero would be misleading
+    total, totals = 0.0, []
+    for seconds in lengths:
+        total += 0 if math.isnan(seconds) else seconds
+        totals.append(total)
+    size = time_unit(total)[1]
+    return {"game_seconds": lengths, "cumulative_time": [t / size for t in totals],
+            "cumulative_seconds": totals,
+            "cumulative_minutes": [t / 60 for t in totals]}
+
+
 def load(dataset, runs, game=None, path=None):
     """-> {column name: [values]}; empty if there is nothing to show."""
     if dataset == GAMES:
-        table = columns(game_rows(runs))
+        rows = game_rows(runs)
+        table = columns(rows)
         if table:
-            table = {"game": list(range(1, len(next(iter(table.values()))) + 1)), **table}
+            table = {"game": list(range(1, len(rows) + 1)), **training_time(rows, runs), **table}
         return table
     if dataset == GENERATIONS:
         history = runs / "learner_history.jsonl"
@@ -118,34 +160,65 @@ def rolling(values, window):
     return out
 
 
+def clear(axes):
+    """Empty the graph, including any right-hand time axis from the last draw."""
+    for other in list(axes.figure.axes):
+        if other is not axes and other.get_label() == "time":
+            other.remove()
+    axes.clear()
+
+
 def draw(axes, table, x, ys, chart, window):
     """Draw the chosen columns. x may be None, meaning the row number."""
-    axes.clear()
+    clear(axes)
+
+    def title_of(name):
+        if name == "cumulative_time" and "cumulative_seconds" in table:
+            return f"{name} ({time_unit(table['cumulative_seconds'][-1])[0]})"
+        return name
+
     if chart == "Histogram":
         data = [[v for v in table[y] if not math.isnan(v)] for y in ys]
         axes.hist(data, bins=30, label=ys)
-        axes.set_xlabel(", ".join(ys))
+        axes.set_xlabel(", ".join(map(title_of, ys)))
         axes.set_ylabel("count")
     else:
         across = table[x] if x else list(range(1, len(table[ys[0]]) + 1))
+        # running totals get their own scale, so they don't flatten everything else
+        times = [y for y in ys if y in CUMULATIVE]
+        others = [y for y in ys if y not in CUMULATIVE]
+        right = axes.twinx() if times and others else None
+        if right:
+            right.set_label("time")
+            right.set_ylabel(", ".join(map(title_of, times)))
         for y in ys:
-            smooth = window > 1
+            target = right if right and y in times else axes
+            # a fixed colour: the second axis would otherwise repeat the first's
+            fixed = {"color": f"C{ys.index(y)}"}
+            smooth = window > 1 and y not in CUMULATIVE
             if chart == "Line":
-                line, = axes.plot(across, table[y], linewidth=1, alpha=0.35 if smooth else 1,
-                                  label=y)
+                line, = target.plot(across, table[y], linewidth=1, alpha=0.35 if smooth else 1,
+                                  label=title_of(y), **fixed)
                 colour = line.get_color()
             else:
-                colour = axes.scatter(across, table[y], s=14, alpha=0.6, label=y).get_facecolor()[0]
+                colour = target.scatter(across, table[y], s=14, alpha=0.6, label=title_of(y),
+                                        **fixed).get_facecolor()[0]
             if smooth:
-                axes.plot(across, rolling(table[y], window), linewidth=2, color=colour,
+                target.plot(across, rolling(table[y], window), linewidth=2, color=colour,
                           label=f"{y} (average of {window})")
-        axes.set_xlabel(x or "row")
-        axes.set_ylabel(", ".join(ys))
+        axes.set_xlabel(title_of(x or "row"))
+        axes.set_ylabel(", ".join(map(title_of, others or times)))
         if x in ("game", "generation"):
             axes.xaxis.set_major_locator(MaxNLocator(integer=True))
     axes.grid(alpha=0.3)
     if len(ys) > 1 or window > 1:
-        axes.legend()
+        handles, labels = [], []
+        for each in axes.figure.axes:
+            found = each.get_legend_handles_labels()
+            handles += found[0]
+            labels += found[1]
+        # on the top axes, so the other axes' lines don't cover it
+        axes.figure.axes[-1].legend(handles, labels)
 
 
 class App:
@@ -254,7 +327,13 @@ class App:
         if dataset == CUSTOM:
             return Path(self.path).name
         game = self.games.get(self.game.get())
-        return f"{self.phone.get()}: {dataset.lower()}" + (f"\n{game}" if game else "")
+        title = f"{self.phone.get()}: {dataset.lower()}" + (f"\n{game}" if game else "")
+        used = [self.x.get(), *(self.y.get(i) for i in self.y.curselection())]
+        if dataset == GAMES and any(name in CUMULATIVE for name in used):
+            untimed = sum(math.isnan(s) for s in self.table.get("game_seconds", []))
+            if untimed:
+                title += f"\n{untimed} game(s) with no recorded time are not in the total"
+        return title
 
     def redraw(self):
         if not hasattr(self, "canvas"):
@@ -269,7 +348,7 @@ class App:
             draw(self.axes, self.table, x, names, self.chart.get(), window)
             self.axes.set_title(self.title())
         else:
-            self.axes.clear()
+            clear(self.axes)
             self.axes.set_axis_off()
             why = ("Choose something to plot from the list." if self.table else
                    "No data here yet.\nTrain first, pick another phone, or open a CSV file.")
