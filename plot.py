@@ -9,6 +9,9 @@ you choose. "Open a CSV file" plots any other log.
 import csv
 import json
 import math
+import os
+import subprocess
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -108,10 +111,71 @@ def training_time(rows, runs):
             "cumulative_minutes": [t / 60 for t in totals]}
 
 
-def load(dataset, runs, game=None, path=None):
+def game_folder(row, runs):
+    """Where a game's log is kept, or None if that folder has gone."""
+    folder = runs / row["folder"] if row.get("folder") else None
+    return folder if folder and folder.is_dir() else None
+
+
+def open_folder(folder):
+    """Show a folder in the system's file manager."""
+    if sys.platform == "win32":
+        os.startfile(folder)
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
+
+
+def duration(seconds):
+    if math.isnan(seconds):
+        return "not recorded"
+    minutes, secs = divmod(round(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes}m {secs}s"
+    return f"{minutes}m {secs}s" if minutes else f"{seconds:.1f}s"
+
+
+def describe(table, rows, i, runs, window):
+    """The hover text for game number i + 1."""
+    def value(name):
+        return table[name][i] if name in table else math.nan
+
+    lines = [f"Game {i + 1}", f"Hits: {value('hits'):g}",
+             f"Playtime: {duration(value('game_seconds'))}"]
+    seconds = value("game_seconds")
+    if seconds > 0:
+        lines.append(f"Hits per minute: {value('hits') * 60 / seconds:.1f}")
+    if window > 1:
+        lines.append(f"Average of {window}: {rolling(table['hits'][:i + 1], window)[-1]:.1f}")
+    if not math.isnan(value("generation")):
+        lines.append(f"Generation: {value('generation'):g}")
+    if "cumulative_seconds" in table:
+        lines.append(f"Training time so far: {duration(value('cumulative_seconds'))}")
+    # whatever else the games list records
+    shown = {"hits", "generation", "folder", *DURATIONS}
+    lines += [f"{k}: {v}" for k, v in rows[i].items() if k and v and k not in shown][:6]
+    if rows[i].get("folder"):
+        lines.append(f"Folder: {rows[i]['folder']}")
+    lines.append("Click to open the folder" if game_folder(rows[i], runs)
+                 else "Folder no longer there")
+    return "\n".join(lines)
+
+
+def load(dataset, runs, game=None, path=None, rows=None):
     """-> {column name: [values]}; empty if there is nothing to show."""
+    table = read_table(dataset, runs, game, path, rows)
+    if "generation" in table:           # part of a generation means nothing
+        table["generation"] = [math.floor(v) if math.isfinite(v) else v
+                               for v in table["generation"]]
+    return table
+
+
+def read_table(dataset, runs, game, path, kept):
+    """The columns as they were recorded."""
     if dataset == GAMES:
         rows = game_rows(runs)
+        if kept is not None:
+            kept[:] = rows          # the text behind each point, for hovering
         table = columns(rows)
         if table:
             table = {"game": list(range(1, len(rows) + 1)), **training_time(rows, runs), **table}
@@ -168,6 +232,24 @@ def clear(axes):
     axes.clear()
 
 
+def shade_generations(axes, across, generations, x):
+    """Grey columns behind the odd generations; even ones stay white."""
+    if x == "generation":               # one column centred on each number
+        spans = [(g - 0.5, g + 0.5) for g in sorted(set(generations)) if g % 2 == 1]
+    else:
+        points = [(a, g) for a, g in zip(across, generations)
+                  if math.isfinite(a) and math.isfinite(g)]
+        # columns only make sense if x never goes backwards (game, time)
+        if len(points) < 2 or any(b[0] < a[0] for a, b in zip(points, points[1:])):
+            return
+        starts = [p for i, p in enumerate(points) if i == 0 or p[1] != points[i - 1][1]]
+        end = 2 * points[-1][0] - points[-2][0]     # give the last game its width
+        edges = [a for a, _ in starts[1:]] + [end]
+        spans = [(a, b) for (a, g), b in zip(starts, edges) if g % 2 == 1]
+    for left, right in spans:
+        axes.axvspan(left, right, color="0.9", linewidth=0, zorder=0)
+
+
 def draw(axes, table, x, ys, chart, window):
     """Draw the chosen columns. x may be None, meaning the row number."""
     clear(axes)
@@ -187,6 +269,8 @@ def draw(axes, table, x, ys, chart, window):
         # running totals get their own scale, so they don't flatten everything else
         times = [y for y in ys if y in CUMULATIVE]
         others = [y for y in ys if y not in CUMULATIVE]
+        if "generation" in table and "generation" in (x, *ys):
+            shade_generations(axes, across, table["generation"], x)
         right = axes.twinx() if times and others else None
         if right:
             right.set_label("time")
@@ -195,10 +279,12 @@ def draw(axes, table, x, ys, chart, window):
             target = right if right and y in times else axes
             # a fixed colour: the second axis would otherwise repeat the first's
             fixed = {"color": f"C{ys.index(y)}"}
-            smooth = window > 1 and y not in CUMULATIVE
+            smooth = window > 1 and y not in CUMULATIVE and y != "generation"
             if chart == "Line":
                 line, = target.plot(across, table[y], linewidth=1, alpha=0.35 if smooth else 1,
-                                  label=title_of(y), **fixed)
+                                  label=title_of(y), **fixed,
+                                    drawstyle="steps-post" if y == "generation" else "default",
+                                    marker="o" if y == "hits" else None, markersize=4)
                 colour = line.get_color()
             else:
                 colour = target.scatter(across, table[y], s=14, alpha=0.6, label=title_of(y),
@@ -209,7 +295,10 @@ def draw(axes, table, x, ys, chart, window):
         axes.set_xlabel(title_of(x or "row"))
         axes.set_ylabel(", ".join(map(title_of, others or times)))
         if x in ("game", "generation"):
-            axes.xaxis.set_major_locator(MaxNLocator(integer=True))
+            # min_n_ticks=1: otherwise a very short range falls back to decimals
+            axes.xaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=1))
+        if others == ["generation"]:
+            axes.yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=1))
     axes.grid(alpha=0.3)
     if len(ys) > 1 or window > 1:
         handles, labels = [], []
@@ -224,6 +313,7 @@ def draw(axes, table, x, ys, chart, window):
 class App:
     def __init__(self, root):
         self.root, self.table, self.games, self.path = root, {}, {}, None
+        self.rows, self.points, self.tip, self.hovered = [], [], None, None
         root.title("Autoplayer graphs")
         root.geometry("1100x700")
 
@@ -277,7 +367,9 @@ class App:
         self.figure = Figure(layout="constrained")
         self.axes = self.figure.add_subplot()
         self.canvas = FigureCanvasTkAgg(self.figure, master=right)
-        NavigationToolbar2Tk(self.canvas, right)        # zoom and pan
+        self.toolbar = NavigationToolbar2Tk(self.canvas, right)     # zoom and pan
+        self.canvas.mpl_connect("motion_notify_event", self.hover)
+        self.canvas.mpl_connect("button_press_event", self.click)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.change_data()
 
@@ -293,9 +385,10 @@ class App:
 
     def change_game(self):
         dataset = self.dataset.get()
+        self.rows = []
         try:
             self.table = load(dataset, PHONES[self.phone.get()],
-                              self.games.get(self.game.get()), self.path)
+                              self.games.get(self.game.get()), self.path, self.rows)
         except (OSError, ValueError, KeyError, csv.Error) as error:
             self.table = {}
             messagebox.showerror("Couldn't read the data", str(error))
@@ -344,9 +437,11 @@ class App:
             window = max(1, int(self.window.get()))
         except ValueError:          # half-typed
             return
+        self.points, self.tip, self.hovered = [], None, None
         if self.table and names:
             draw(self.axes, self.table, x, names, self.chart.get(), window)
             self.axes.set_title(self.title())
+            self.points = self.hit_points(x, names)
         else:
             clear(self.axes)
             self.axes.set_axis_off()
@@ -356,6 +451,59 @@ class App:
         if self.table and names:
             self.axes.set_axis_on()
         self.canvas.draw_idle()
+
+    def hit_points(self, x, names):
+        """(row, axes, x, y) for every point on the plain hits line."""
+        if not (self.rows and "hits" in names and self.chart.get() != "Histogram"):
+            return []
+        across = self.table[x] if x else range(1, len(self.table["hits"]) + 1)
+        return [(i, self.axes, a, b) for i, (a, b) in enumerate(zip(across, self.table["hits"]))
+                if math.isfinite(a) and math.isfinite(b)]
+
+    def point_at(self, event):
+        """The point under the mouse, within a few pixels, or None."""
+        if event.x is None or not self.points:
+            return None
+        spots = self.axes.transData.transform([(a, b) for _, _, a, b in self.points])
+        far, point = min(((math.hypot(px - event.x, py - event.y), point)
+                          for (px, py), point in zip(spots, self.points)), key=lambda p: p[0])
+        return point if far <= 6 * self.figure.dpi / 100 and event.inaxes else None
+
+    def hover(self, event):
+        point = self.point_at(event)
+        row = point[0] if point else None
+        if row == self.hovered:
+            return
+        self.hovered = row
+        if self.tip:
+            self.tip.remove()
+            self.tip = None
+        if point:
+            i, axes, a, b = point
+            # open towards the middle, so the box stays on the graph
+            right, top = event.x > self.figure.bbox.width / 2, event.y > self.figure.bbox.height / 2
+            window = max(1, int(self.window.get() or 1))
+            self.tip = self.figure.axes[-1].annotate(
+                describe(self.table, self.rows, i, PHONES[self.phone.get()], window),
+                xy=(a, b), xycoords=axes.transData, textcoords="offset points",
+                xytext=(-12 if right else 12, -12 if top else 12),
+                ha="right" if right else "left", va="top" if top else "bottom",
+                fontsize=9, zorder=10, annotation_clip=False,
+                bbox={"boxstyle": "round", "fc": "white", "ec": "0.5"})
+            self.tip.set_in_layout(False)       # don't resize the graph to fit it
+        self.canvas.draw_idle()
+
+    def click(self, event):
+        point = self.point_at(event)
+        if not point or event.button != 1 or self.toolbar.mode:     # zooming or panning
+            return
+        folder = game_folder(self.rows[point[0]], PHONES[self.phone.get()])
+        if not folder:
+            return messagebox.showinfo("Folder not found", "That game's folder is no longer there.")
+        try:
+            open_folder(folder)
+        except OSError as error:
+            messagebox.showerror("Couldn't open the folder", str(error))
 
     def save(self):
         if not (self.table and self.y.curselection()):
