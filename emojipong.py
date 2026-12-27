@@ -3,6 +3,7 @@
 
 Right Option (⌥) = start / stop        Esc = stop
 """
+import json
 import sys
 import threading
 import time
@@ -159,17 +160,21 @@ class Follower:
     def __init__(self):
         self.bias = 0.0           # how far the mouse must be from the paddle
         self.wanted, self.since = None, 0.0
-        self.seen = None
+        self.spot, self.spot_since = None, 0.0
 
-    def update(self, t, wanted, paddle_x):
-        previous, self.seen = self.seen, paddle_x
+    def update(self, t, wanted, paddle_x, live):
+        """live = the game visibly moved in this frame. The screen often repeats
+        a frame, which makes a sliding paddle look as if it has stopped."""
         if self.wanted is None or abs(wanted - self.wanted) > 1:
-            self.wanted, self.since = wanted, t
-        elif (paddle_x is not None and previous is not None and t - self.since > 0.15
-              and abs(paddle_x - previous) < 3 and abs(wanted - paddle_x) > 5):
-            # it has had time to arrive and has stopped, but in the wrong place
-            self.bias = float(np.clip(self.bias + wanted - paddle_x, -90, 90))
-            self.since = t
+            self.wanted, self.since, self.spot = wanted, t, None
+        elif live and paddle_x is not None:
+            if self.spot is None or abs(paddle_x - self.spot) >= 3:
+                self.spot, self.spot_since = paddle_x, t
+            elif (t - self.spot_since > 0.2 and t - self.since > 0.3
+                  and abs(wanted - paddle_x) > 5):
+                # it has had plenty of time, and is resting in the wrong place
+                self.bias = float(np.clip(self.bias + wanted - paddle_x, -90, 90))
+                self.since, self.spot = t, None
         return wanted + self.bias
 
 
@@ -232,6 +237,17 @@ class Tracker:
         self.dir = None             # (+1 or -1, +1 or -1); +1 = right / down
         self.last_seen = None
         self.target = self.px + self.pw / 2
+        self.known = None           # where the ball landed here in earlier games
+
+    def straight_in(self):
+        """The landing spot when it is now certain: nearly down, no wall left."""
+        _, x, y = self.ball
+        sx, sy = self.dir
+        away = self.floor - y
+        land = x + sx * away
+        if sy > 0 and 0 <= away <= 3 * (self.step() or 0) and self.left <= land <= self.right:
+            return land
+        return None
 
     def find_ball(self, frame, t):
         found = []
@@ -464,8 +480,11 @@ class Tracker:
                              sx * x / self.W, self.pw / self.W, physics / self.W)
             if self.model is not None:
                 physics += float(np.clip(np.dot(self.model, self.features), -20, 20))
+            if self.known is not None:          # memory beats working it out
+                sure = self.straight_in()
+                physics = self.known if sure is None else sure
             goal = float(np.clip(physics, half, self.W - half))
-            if abs(goal - self.target) > self.p["deadband"]:        # ignore tiny wobbles
+            if self.known is not None or abs(goal - self.target) > self.p["deadband"]:
                 self.target = goal
         half = self.pw / 2
         self.target = float(np.clip(self.target, half, self.W - half))
@@ -489,6 +508,52 @@ def find_play_again(img):
     return None
 
 
+class Rally:
+    """The game serves the same rally every time, so remember where the ball came
+    down. Matching the last few landings says where we are in it, even if one was
+    missed along the way. If this game differs, nothing matches and the ordinary
+    prediction is used."""
+
+    KEEP, CLOSE, SHORTEST, LONGEST = 40, 6, 3, 6
+
+    def __init__(self, path):
+        self.path = path
+        self.games = json.loads(path.read_text()) if path.exists() else []
+
+    def next(self, seen):
+        """Landings so far in this game -> where the next one should be, or None."""
+        for n in range(min(self.LONGEST, len(seen)), self.SHORTEST - 1, -1):
+            tail = seen[-n:]
+            if None in tail:
+                continue
+            found, after = False, []
+            for game in self.games:
+                for i in range(n, len(game) + 1):
+                    if all(b is not None and abs(a - b) <= self.CLOSE
+                           for a, b in zip(tail, game[i - n:i])):
+                        found = True
+                        if i < len(game) and game[i] is not None:
+                            after.append(game[i])
+            if found:                   # don't fall back to a vaguer match
+                if not after:
+                    return None         # further than we have ever been
+                middle = float(np.median(after))
+                agree = [v for v in after if abs(v - middle) <= 8]
+                return float(np.mean(agree)) if 3 * len(agree) >= 2 * len(after) else None
+        return None
+
+    def add(self, landings):
+        if len(landings) <= self.SHORTEST:
+            return
+        self.games.append([None if x is None else round(x, 1) for x in landings])
+        while len(self.games) > self.KEEP:      # drop the shortest, oldest first
+            self.games.remove(min(self.games, key=len))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.games))
+        tmp.replace(self.path)
+
+
 class Landings:
     """Watches each time the ball comes down to the paddle. This is the reward
     signal (hit or not, and how centred) and the training data for the model."""
@@ -496,13 +561,30 @@ class Landings:
     def __init__(self):
         self.hits, self.centring, self.samples = 0, [], []
         self.fall, self.pending, self.times = None, [], []
+        self.contacts, self.step = [], 12   # where it landed each time (None = unsure)
+
+    def where(self, tracker):
+        """Where the ball seen on the way down meets the paddle, if that's certain.
+        Follows the game's rule: it turns only after crossing a wall."""
+        _, x, y, dx, _ = self.fall
+        steps = max(int(round((tracker.floor - y) / self.step)), 0)
+        for i in range(steps):
+            # too close to a wall to say which way it went, unless it's one step
+            if steps > 1 and min(abs(x - tracker.left), abs(x - tracker.right)) < 1.5:
+                return None
+            if x < tracker.left:
+                dx = 1
+            elif x > tracker.right:
+                dx = -1
+            x += dx * self.step
+        return float(np.clip(x, 0, tracker_width))
 
     def update(self, t, tracker, finger):
         if not tracker.ball or tracker.ball[0] != t or not tracker.dir:
             return
         _, x, y = tracker.ball
         dx, dy = tracker.dir
-        step = max(tracker.step() or 0, 12)
+        step = self.step = max(tracker.step() or 0, 12)
         if dy > 0:
             if y > tracker.floor - max(3 * step, 100):
                 self.fall = (t, x, y, dx, finger)
@@ -512,23 +594,31 @@ class Landings:
         if tracker.features is not None and not self.fall:
             self.pending.append(tracker.features)
         if self.fall and t - self.fall[0] < 0.5 and y > tracker.floor - max(6 * step, 220):
-            _, fx, fy, fdx, at = self.fall
-            actual = reflect(fx + fdx * max(tracker.floor - fy, 0), tracker.left, tracker.right)
+            at = self.fall[4]
+            actual = self.where(tracker)
             reach = tracker.pw / 2 + (tracker.radius or 23)
             self.hits += 1
             self.times.append(t)
-            self.centring.append(1 - min(abs(at - actual) / reach, 1))
-            self.close(actual)
+            self.contacts.append(actual)
+            if actual is None:
+                self.pending, self.fall = [], None
+            else:
+                self.centring.append(1 - min(abs(at - actual) / reach, 1))
+                self.close(actual)
 
     def close(self, actual):
         """Label every prediction made on the way down with where it really landed."""
         self.samples += [(*f, actual - f[-1] * tracker_width) for f in self.pending]
         self.pending, self.fall = [], None
 
-    def missed(self):
+    def missed(self, tracker):
         if self.fall:                       # it came down and never went back up
-            _, fx, fy, fdx, _ = self.fall
-            self.close(float(np.clip(fx + fdx * 30, 0, tracker_width)))
+            actual = self.where(tracker)
+            self.contacts.append(actual)    # next time we'll know this one
+            if actual is None:
+                self.pending, self.fall = [], None
+            else:
+                self.close(actual)
 
 
 def play_game(capture, region, size, stop, out, params=None, model=None):
@@ -540,7 +630,8 @@ def play_game(capture, region, size, stop, out, params=None, model=None):
     out.mkdir(parents=True, exist_ok=False)
     frame = capture()
     paddle = find_paddle(frame)
-    result = {"hits": 0, "seconds": 0.0, "centring": 0.0, "stalled": False, "ended": "no_paddle"}
+    result = {"hits": 0, "seconds": 0.0, "centring": 0.0, "stalled": False, "ended": "no_paddle",
+              "recalled": 0, "recall_right": 0}
     if not paddle:
         cv2.imwrite(str(out / "last.png"), frame)
         return result
@@ -548,8 +639,9 @@ def play_game(capture, region, size, stop, out, params=None, model=None):
     y = top + (paddle[1] + paddle[3] / 2) * k
     pos = (left + tracker.target * k, y)
     log = ["time,ball_x,ball_y,dir_x,dir_y,target,finger,paddle_x,grab_ms,detect_ms,"
-           "paddle_width,floor,mouse,radius,region,step,hits,new_frame"]
+           "paddle_width,floor,mouse,radius,region,step,hits,new_frame,recall"]
     landings, follower = Landings(), Follower()
+    rally, seen = Rally(RUNS / "rally.json"), 0
     film, miss_film = deque(maxlen=60), []
     finger, frames = tracker.target, 0
     stalls = []                         # when the picture froze during play
@@ -582,12 +674,20 @@ def play_game(capture, region, size, stop, out, params=None, model=None):
             move = float(np.clip(target - finger, -limit, limit))
             if abs(move) >= 0.5:
                 finger += move
-            aim = follower.update(now, finger, measured[0] if measured else None)
+            aim = follower.update(now, finger, measured[0] if measured else None,
+                                  new and tracker.last_seen == now)
             end = (left + aim * k, y)
             if abs(end[0] - pos[0]) >= 0.5:
                 glide(pos, end, step=40, delay=0.001)
                 pos = end
             landings.update(now, tracker, measured[0] if measured else finger)
+            if len(landings.contacts) > seen:       # a bounce: look up the next one
+                seen = len(landings.contacts)
+                actual = landings.contacts[-1]
+                if tracker.known is not None and actual is not None:
+                    result["recalled"] += 1
+                    result["recall_right"] += abs(tracker.known - actual) <= 10
+                tracker.known = rally.next(landings.contacts)
             film.append((now - start, frame, finger))
             if tracker.ball and tracker.ball[0] == now and tracker.ball[2] > tracker.floor + 8:
                 miss_film = list(film)  # the last one of these is the real miss
@@ -598,15 +698,20 @@ def play_game(capture, region, size, stop, out, params=None, model=None):
                        f"{(now - asked) * 1000:.0f},{(detected - now) * 1000:.0f},"
                        f"{tracker.pw:.0f},{tracker.floor:.0f},{aim:.0f},"
                        f"{tracker.radius or 0:.0f},{w}x{h},{tracker.step() or 0:.1f},"
-                       f"{landings.hits},{int(new)}")
+                       f"{landings.hits},{int(new)},"
+                       f"{-1 if tracker.known is None else tracker.known:.0f}")
             # allow longer for the first serve
             if now - tracker.last_seen > (LOST_AFTER if tracker.ball else 3 * LOST_AFTER):
                 result["ended"] = "lost"
                 break
             time.sleep(0.004)
     finally:
-        mouse("up", pos)
-        landings.missed()
+        try:
+            mouse("up", pos)
+        except OSError as error:        # phone unplugged: still save the game
+            print(f"Couldn't lift the finger: {error}")
+        landings.missed(tracker)
+        rally.add(landings.contacts)
         end_t = (landings.times[-1] - start) if landings.times else 0.0
         result.update(
             hits=landings.hits, seconds=round(time.monotonic() - start, 1),

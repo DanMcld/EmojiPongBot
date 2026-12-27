@@ -20,19 +20,22 @@ from pathlib import Path
 import numpy as np
 
 import emojipong as pong
+import tune
 
 STATE = pong.RUNS / "learner.json"
 HISTORY = pong.RUNS / "learner_history.jsonl"
 GAMES = pong.RUNS / "games.csv"
-POPULATION, ELITE, GAMES_EACH = 8, 3, 2
+# every game plays the same rally, so one game each is enough to compare settings
+POPULATION, ELITE, GAMES_EACH = 6, 2, 1
 STORAGE_LIMIT = 5 * 1024 ** 3               # for runs/ and runs_android/ together
 # only for looking into misses: nothing is ever learned from these
 DISPOSABLE = ("log.csv", "miss.png", "last.png")
 KEEP_NEWEST, KEEP_BEST = 20, 10             # games whose files are always kept
-# name: (starting spread, lowest, highest)
-SPACE = {"aim": (3, -15, 15), "left": (1.5, -6, 6), "right": (1.5, -6, 6), "top": (2, -8, 8),
-         "floor": (3, -10, 10), "spread": (0.3, 0, 2.5), "deadband": (1.5, 0, 14),
-         "max_speed": (500, 2500, 7000), "lead": (0.07, 0, 0.5)}
+# Only what has to be tried on the phone is searched live: (starting spread, lowest,
+# highest). tune.py works out the prediction settings from saved games instead.
+SPACE = {"aim": (3, -15, 15), "deadband": (1.5, 0, 14), "max_speed": (500, 2500, 7000)}
+# the order of the settings in learner.json files saved before this change
+OLD_NAMES = ["aim", "left", "right", "top", "floor", "spread", "deadband", "max_speed", "lead"]
 NAMES = list(SPACE)
 LOW = np.array([SPACE[n][1] for n in NAMES], float)
 HIGH = np.array([SPACE[n][2] for n in NAMES], float)
@@ -48,6 +51,11 @@ def reward(result):
 class Learner:
     def __init__(self):
         self.s = json.loads(STATE.read_text()) if STATE.exists() else None
+        if self.s and len(self.s["mean"]) == len(OLD_NAMES):     # keep what it learned
+            old = dict(zip(OLD_NAMES, self.s["best"] or self.s["mean"]))
+            self.s.update(mean=[old[n] for n in NAMES], sigma=SIGMA.tolist(), population=[],
+                          scores=[], best=None, best_score=None,
+                          fixed={n: old[n] for n in tune.PREDICTION})
         # a search saved with a different set of settings is started again
         if not self.s or len(self.s["mean"]) != len(NAMES):
             self.s = {"generation": 0, "mean": [pong.DEFAULTS[n] for n in NAMES],
@@ -67,15 +75,18 @@ class Learner:
     def next(self):
         """-> (candidate number, settings): whoever has played fewest games."""
         i = min(range(POPULATION), key=lambda j: len(self.s["scores"][j]))
-        return i, dict(zip(NAMES, self.s["population"][i]))
+        return i, self.settings(self.s["population"][i])
 
     def best(self):
-        return dict(zip(NAMES, self.s["best"] or self.s["mean"]))
+        return self.settings(self.s["best"] or self.s["mean"])
+
+    def settings(self, searched):
+        return {**pong.DEFAULTS, **self.s.get("fixed", {}), **dict(zip(NAMES, searched))}
 
     def learn(self, i, result):
         """Record a game. Returns False if it wasn't a fair test."""
-        if result["hits"] == 0 and result["seconds"] < 10:
-            return False                        # the game never really started
+        if result["hits"] == 0:
+            return False                        # something broke: says nothing about settings
         unfair = result["ended"] == "stopped" or result["stalled"]
         if unfair and (result["ended"] == "stopped" or self.s["retries"] < 2):
             self.s["retries"] += result["stalled"]
@@ -187,6 +198,8 @@ def prune(limit=STORAGE_LIMIT, folders=None):
 class Trainer(pong.App):
     def play(self):
         pong.RUNS.mkdir(exist_ok=True)
+        if not (pong.RUNS / "rally.json").exists():
+            print(tune.build_rally())           # learn from the games already saved
         learner = Learner()
         frozen = "--best" in sys.argv
         session = pong.RUNS / time.strftime("session-%Y%m%d-%H%M%S")
@@ -216,12 +229,13 @@ class Trainer(pong.App):
                     "generation": generation, "candidate": i, **result,
                     "reward": round(reward(result), 3), "counted": counted,
                     "model": learner.s["model"] is not None,
-                    **{n: round(params[n], 2) for n in NAMES}})
+                    **{n: round(params[n], 2) for n in pong.DEFAULTS}})
             freed = prune()
             if freed:
                 print(f"Storage limit reached: freed {freed / 1024 ** 2:.0f} MB of old game files.")
             self.message = (f"Game {number}: {result['hits']} hits"
-                            f"{' (picture froze)' if result['stalled'] else ''}. {note}")
+                            f"{' (picture froze)' if result['stalled'] else ''}. "
+                            f"Memory right {result['recall_right']}/{result['recalled']}. {note}")
             print(self.message)
             if failures >= 3:
                 self.message = "Three games with no hits: something is wrong. Training stopped."
