@@ -1,6 +1,8 @@
 numpy
 opencv-python-headless
 mss
-pyobjc-framework-Quartz
-pyobjc-framework-ScreenCaptureKit
-pyobjc-framework-CoreMedia
+pyobjc-core==12.2.2
+pyobjc-framework-Cocoa==12.2.2
+pyobjc-framework-Quartz==12.2.2
+pyobjc-framework-CoreMedia==12.2.2
+pyobjc-framework-ScreenCaptureKit==12.2.2
