@@ -27,7 +27,7 @@ POPULATION, ELITE, GAMES_EACH = 8, 3, 2
 # name: (starting spread, lowest, highest)
 SPACE = {"aim": (3, -15, 15), "left": (1.5, -6, 6), "right": (1.5, -6, 6), "top": (2, -8, 8),
          "floor": (3, -10, 10), "spread": (0.3, 0, 2.5), "deadband": (1.5, 0, 14),
-         "max_speed": (500, 2500, 7000)}
+         "max_speed": (500, 2500, 7000), "lead": (0.07, 0, 0.5)}
 NAMES = list(SPACE)
 LOW = np.array([SPACE[n][1] for n in NAMES], float)
 HIGH = np.array([SPACE[n][2] for n in NAMES], float)
@@ -42,9 +42,9 @@ def reward(result):
 
 class Learner:
     def __init__(self):
-        if STATE.exists():
-            self.s = json.loads(STATE.read_text())
-        else:
+        self.s = json.loads(STATE.read_text()) if STATE.exists() else None
+        # a search saved with a different set of settings is started again
+        if not self.s or len(self.s["mean"]) != len(NAMES):
             self.s = {"generation": 0, "mean": [pong.DEFAULTS[n] for n in NAMES],
                       "sigma": SIGMA.tolist(), "population": [], "scores": [], "retries": 0,
                       "best": None, "best_score": None, "model": None}
@@ -69,6 +69,8 @@ class Learner:
 
     def learn(self, i, result):
         """Record a game. Returns False if it wasn't a fair test."""
+        if result["hits"] == 0 and result["seconds"] < 10:
+            return False                        # the game never really started
         unfair = result["ended"] == "stopped" or result["stalled"]
         if unfair and (result["ended"] == "stopped" or self.s["retries"] < 2):
             self.s["retries"] += result["stalled"]
@@ -131,6 +133,10 @@ class Learner:
 
 
 def record(row):
+    if GAMES.exists():                          # columns changed: keep the old file
+        with GAMES.open() as f:
+            if next(csv.reader(f), None) != list(row):
+                GAMES.rename(GAMES.with_name(time.strftime("games-%Y%m%d-%H%M%S.csv")))
     new = not GAMES.exists()
     with GAMES.open("a", newline="") as f:
         out = csv.DictWriter(f, fieldnames=list(row))
@@ -183,10 +189,12 @@ class Trainer(pong.App):
 
 
 def report():
-    if not GAMES.exists():
+    hits = []
+    for path in sorted(pong.RUNS.glob("games*.csv")):   # older files sort first
+        with path.open() as f:
+            hits += [int(r["hits"]) for r in csv.DictReader(f)]
+    if not hits:
         return print("No games yet.")
-    with GAMES.open() as f:
-        hits = [int(r["hits"]) for r in csv.DictReader(f)]
     print(f"{len(hits)} games, best {max(hits)} hits")
     for a in range(0, len(hits), 16):
         block = hits[a:a + 16]

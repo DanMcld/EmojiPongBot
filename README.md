@@ -1,27 +1,39 @@
 # Emoji Pong autoplayer
 
-Plays the **Instagram emoji paddle game** on your iPhone from your Mac, using iPhone Mirroring. It watches the ball, predicts where it will land (including wall bounces) and drags the paddle there.
+Plays the **Instagram emoji paddle game**. It watches the ball, predicts where it will land (including wall bounces), drags the paddle there and learns from the games it plays.
 
-## Requirements
+It works with:
 
-- A Mac and iPhone that support iPhone Mirroring (macOS Sequoia 15 or later)
-- Python 3 with Tkinter (with Homebrew Python, also run `brew install python-tk`)
+- **iPhone**, from a Mac using iPhone Mirroring. It controls your mouse while it plays.
+- **Android**, over USB. Your mouse stays free.
 
 ## Install
 
 ```bash
-git clone <your-repo-url> emojipong
-cd emojipong
+git clone <your-repo-url> EmojiPongBot
+cd EmojiPongBot
 python3 -m venv .venv
 source .venv/bin/activate
+```
+
+Then install the packages for your phone (below).
+
+## iPhone
+
+### Requirements
+
+- A Mac and iPhone that support iPhone Mirroring (macOS Sequoia 15 or later)
+- Python 3 with Tkinter (with Homebrew Python, also run `brew install python-tk`)
+
+```bash
 pip install -r requirements.txt
 ```
 
-## Permissions
+### Permissions
 
-On first run, macOS asks you to let your terminal app record the screen, control the computer and monitor input. Allow these in **System Settings > Privacy & Security**, then quit and reopen the terminal.
+On first run, macOS asks you to let your terminal or editor record the screen, control the computer and monitor input. Allow these in **System Settings > Privacy & Security**, then quit and reopen it.
 
-## Usage
+### Play
 
 ```bash
 python3 emojipong.py
@@ -36,9 +48,9 @@ python3 emojipong.py
 | Right Option (⌥) | Start / stop |
 | Esc | Stop |
 
-To check that mouse control works, run `python3 emojipong.py --test`, select the screen and press Right Option. The paddle should move left, right, then back to the centre.
+To check mouse control, run `python3 emojipong.py --test`, select the screen and press Right Option. The paddle should move left, right, then back to the centre.
 
-## Training
+### Train
 
 ```bash
 caffeinate -di python3 train.py     # play, learn, press Play again, repeat
@@ -46,22 +58,56 @@ python3 train.py --best             # repeat with the best settings, no learning
 python3 train.py --report           # progress
 ```
 
-Select the phone screen and press Right Option. Esc stops; progress is saved after every game. The program controls your mouse while it runs.
+Select the phone screen and press Right Option. Esc stops.
+
+## Android
+
+### Requirements
+
+- An Android phone with **USB debugging** turned on (in Developer options)
+- `adb` (on a Mac: `brew install android-platform-tools`)
+
+```bash
+pip install -r requirements-android.txt
+```
+
+Connect the phone, unlock it, accept the debugging prompt and check that `adb devices` lists it.
+
+The first run downloads [scrcpy](https://github.com/Genymobile/scrcpy)'s server from its GitHub releases and verifies its checksum. It is used to read the screen and send touches.
+
+### Set up
+
+Open the game on the phone, then:
+
+```bash
+python3 android.py --calibrate      # you play by hand, for 30 seconds or more
+python3 android.py --test           # the paddle should move left, right, centre
+```
+
+Calibration measures where the walls and paddle height are on your phone and saves them to `android.json`. It finishes at the game-over screen. If it reports too few bounces, run it again and play longer.
+
+### Train and play
+
+```bash
+python3 android.py                  # play, learn, Play again, repeat
+python3 android.py --best           # repeat with the best settings, no learning
+python3 android.py --report         # progress
+```
+
+Press Ctrl+C to stop.
+
+## How it learns
 
 - **Reward:** log of the hit count, plus up to 1 point for catching near the middle of the paddle.
 - **Settings search:** cross-entropy method, 8 candidates playing 2 games each per generation (16 games).
 - **Landing correction:** ridge regression on all logged landings, used only if it cuts error by 5% on held-out games.
 - **Unfair games:** if the picture froze near the end, the game is logged but replayed (up to twice).
 
-Hits are counted from ball tracking, so check `last.png` against the game's own score now and then. To start learning afresh, move `runs/` somewhere else.
+Progress is saved after every game. iPhone and Android learn separately, in `runs/` and `runs_android/`. To start again from scratch, move that folder somewhere else.
 
-## Screen capture
+## Logs and troubleshooting
 
-`fastcapture.py` uses Apple's ScreenCaptureKit and captures from the main display, so keep iPhone Mirroring there. If fast capture fails, the program falls back to slower screenshots and prints the reason in the terminal.
-
-## Troubleshooting
-
-Nothing is overwritten. Each game has its own folder in `runs/`:
+Each game gets its own folder:
 
 | File | Contents |
 | --- | --- |
@@ -70,7 +116,19 @@ Nothing is overwritten. Each game has its own folder in `runs/`:
 | `miss.png` | The frames leading up to the miss |
 | `last.png` | The final frame (normally the score screen) |
 
-`runs/games.csv` has one line per training game; `runs/learner.json` is the current learner, with past generations in `learner_history.jsonl`.
+`games.csv` has one line per training game. `learner.json` is the current learner, with past generations in `learner_history.jsonl`.
+
+- Hits are counted from ball tracking, so compare `last.png` with the game's own score now and then.
+- On iPhone, fast capture only sees the main display, so keep iPhone Mirroring there. If it fails, the program uses slower screenshots and prints the reason in the terminal.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `emojipong.py` | Tracking, prediction and the iPhone app |
+| `train.py` | Training and progress reports |
+| `android.py` | Android capture, touch and calibration |
+| `fastcapture.py` | Fast screen capture on macOS |
 
 ## Disclaimer
 

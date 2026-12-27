@@ -1,6 +1,25 @@
+# Python
 __pycache__/
+*.py[cod]
 .venv/
+
+# macOS and editors
 .DS_Store
+.vscode/
+
+# Game logs, screenshots and learned settings (they contain your phone screen)
+runs/
+runs_android/
 pong_debug.png
 pong_miss.png
 pong_log.csv
+
+# Wall positions measured for your own phone by: android.py --calibrate
+android.json
+
+# Downloaded automatically by android.py
+scrcpy-server.jar
+
+# Screen recordings
+*.mp4
+*.mov

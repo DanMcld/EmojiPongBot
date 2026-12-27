@@ -22,9 +22,12 @@ LOST_AFTER = 2.0       # seconds without a moving ball = game over
 TEST = "--test" in sys.argv   # just sweep the paddle left and right
 # settings the trainer is allowed to tune
 DEFAULTS = {"aim": 0.0, "left": 0.0, "right": 0.0, "top": 0.0, "floor": 0.0,
-            "spread": 0.6, "deadband": 6.0, "max_speed": 4000.0}
+            "spread": 0.6, "deadband": 6.0, "max_speed": 4000.0, "lead": 0.25}
 FEATURES = ["bias", "dir_x", "dir_y", "step", "ball_x", "ball_y", "dx_x", "width", "predicted"]
 tracker_width = WIDTH
+# measured walls (left, right, top, floor) for screens laid out differently from
+# the iPhone; android.py fills this in from its calibration
+GEOMETRY = {}
 
 
 _last = [0.0, 0.0]
@@ -98,6 +101,9 @@ def objects(frame):
     b, g, r = cv2.split(cv2.absdiff(frame, (*bg.tolist(), 0)))
     diff = cv2.max(cv2.max(b, g), r)
     mask = (diff > THRESHOLD).astype(np.uint8) * 255
+    for edge in (0, -1):    # a line down the whole edge (seen in screen recordings)
+        if np.count_nonzero(mask[:, edge]) > 0.95 * len(mask):
+            mask[:, edge] = 0
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     return [cv2.boundingRect(c) for c in contours]
@@ -107,7 +113,7 @@ def find_paddle(frame):
     """The wide flat bar near the bottom -> (x, y, w, h) or None."""
     H, W = frame.shape[:2]
     bars = [(x, y, w, h) for x, y, w, h in objects(frame)
-            if H * 0.6 < y < H * 0.95 and w > 2.2 * h and W * 0.1 < w < W * 0.6]
+            if H * 0.6 < y < H - h / 2 and w > 2.2 * h and W * 0.1 < w < W * 0.6]
     return max(bars, key=lambda b: b[2] * b[3], default=None)
 
 
@@ -205,6 +211,12 @@ class Tracker:
         # measured from real games; the floor is then corrected by watching bounces
         self.top, self.floor = height * 82 / 784 + self.p["top"], height * 688 / 784
         self.usual_floor = height * 688 / 784
+        for wall in ("left", "right", "top", "floor"):
+            if wall in GEOMETRY:
+                setattr(self, wall, GEOMETRY[wall] + self.p[wall] * (-1 if wall == "right" else 1)
+                        if wall != "floor" else GEOMETRY[wall])
+        if "floor" in GEOMETRY:
+            self.usual_floor = GEOMETRY["floor"]
         # for each wall: the furthest the ball has carried on from, and the
         # nearest it has turned back from (the left and top ones negated)
         self.start = {"left": -self.left, "right": self.right, "top": -self.top}
@@ -231,7 +243,8 @@ class Tracker:
             if r0 and (x <= 1 or x + w >= self.W - 1) and abs(h - 2 * r0) < 0.3 * r0 and w >= 5:
                 squareish, r = True, r0
                 centre = x + w - r0 if x <= 1 else x + r0
-            if squareish and y + h / 2 < self.py + self.ph:
+            # not the paddle's row: a shrunken paddle looks just like a ball
+            if squareish and y + h / 2 < self.py:
                 found.append((centre, y + h / 2, r))
         previous, self.previous = self.previous, found
         # Only things that moved: score text and pictures stay put.
@@ -380,6 +393,11 @@ class Tracker:
         """A pixel either way can decide whether a bounce happens this step or
         the next, which moves the landing spot a lot. Try the close calls and
         put the paddle where it catches as many of them as possible."""
+        # The ball keeps speeding up, so an average of past steps runs a little
+        # low. A quarter of a pixel decides which way it bounces at about 95 s,
+        # where seven steps almost exactly span the court.
+        if step > 25:
+            step += self.p["lead"]
         outcomes = []                               # (landing x, how likely)
 
         def close(wall):
@@ -455,16 +473,19 @@ class Tracker:
 
 
 def find_play_again(img):
-    """Centre of the game-over screen's wide black button -> (x, y) or None."""
+    """Centre of the game-over screen's wide button -> (x, y) or None.
+
+    iPhone shows a black button with a white label, Android the reverse."""
     H, W = img.shape[:2]
-    mask = (img[:, :, :3].max(axis=2) < 45).astype(np.uint8)
-    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    for x, y, w, h, area in stats[1:n]:
-        if (w > 0.55 * W and 4.5 < w / h < 9.5 and area > 0.75 * w * h
-                and 0.68 * H < y + h / 2 < 0.94 * H):
-            white = (img[y:y + h, x:x + w, :3].min(axis=2) > 110).mean()
-            if 0.008 < white < 0.2:          # it has a white label
-                return int(x + w / 2), int(y + h / 2)
+    darkest = img[:, :, :3].max(axis=2)
+    lightest = img[:, :, :3].min(axis=2)
+    for button, label in ((darkest < 45, lightest > 110), (lightest > 225, darkest < 110)):
+        n, _, stats, _ = cv2.connectedComponentsWithStats(button.astype(np.uint8), connectivity=8)
+        for x, y, w, h, area in stats[1:n]:
+            if (w > 0.55 * W and 4.5 < w / h < 9.5 and area > 0.75 * w * h
+                    and 0.68 * H < y + h / 2 < H - h / 2):
+                if 0.008 < label[y:y + h, x:x + w].mean() < 0.2:
+                    return int(x + w / 2), int(y + h / 2)
     return None
 
 
