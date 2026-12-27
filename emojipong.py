@@ -165,7 +165,9 @@ class Tracker:
         self.W = width
         self.px, self.py, self.pw, self.ph = paddle
         k = width / 360
-        self.left, self.right = 23 * k, width - 23 * k
+        # Fitted to every wall bounce in a full game: the ball carried on from
+        # x = 24.2 and 335.7, and turned back from 336.
+        self.left, self.right = 24.15 * k, width - 24.15 * k
         # measured from real games; the floor is then corrected by watching bounces
         self.top, self.floor = height * 82 / 784, height * 688 / 784
         self.usual_floor = height * 688 / 784
@@ -271,10 +273,15 @@ class Tracker:
         near = [v for v in self.steps if abs(v - middle) <= 1.6]
         return float(np.mean(near)) if near else float(middle)
 
-    def play_forward(self, x, y, sx, sy, step, left, right, top, floor):
-        """Where the ball is on the first step that reaches the paddle."""
+    def play_forward(self, x, y, sx, sy, step, left, right, top):
+        """Where the ball is on the step where it meets the paddle.
+
+        The paddle bounce always leaves the ball level with the paddle, and it
+        retraces the same heights on the way down, so contact is the step that
+        lands on the floor line. One step lower is already a miss.
+        """
         for _ in range(2000):
-            if sy > 0 and y >= floor - 1:
+            if sy > 0 and y >= self.floor - step / 2:
                 break
             if x < left:
                 sx = 1
@@ -290,13 +297,11 @@ class Tracker:
         the next, which moves the landing spot a lot. Try the close calls and
         put the paddle where it catches as many of them as possible."""
         outcomes = []                               # (landing x, how likely)
-        for dl, wl in ((0, 2), (-2, 1), (2, 1)):
-            for dt, wt in ((0, 2), (-5, 1), (5, 1)):
-                for df, wf in ((0, 2), (-3, 1), (3, 1)):
-                    landing = self.play_forward(
-                        x, y, sx, sy, step, self.left + dl, self.right - dl,
-                        self.top + dt, self.floor + df)
-                    outcomes.append((landing, wl * wt * wf))
+        for dl, wl in ((0, 4), (-1, 1), (1, 1)):
+            for dt, wt in ((0, 4), (-1, 1), (1, 1)):
+                landing = self.play_forward(x, y, sx, sy, step, self.left + dl,
+                                            self.right - dl, self.top + dt)
+                outcomes.append((landing, wl * wt))
         likely = outcomes[0][0]
         half, reach = self.pw / 2, self.pw / 2 + (self.radius or 23) - 8
         spots = [likely] + [(a + b) / 2 for a, _ in outcomes for b, _ in outcomes]
