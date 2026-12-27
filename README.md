@@ -17,6 +17,10 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+Note, on intel macs;
+pip install "pyobjc-core==12.2.2" "pyobjc-framework-Cocoa==12.2.2" "pyobjc-framework-Quartz==12.2.2" "pyobjc-framework-CoreMedia==12.2.2" "pyobjc-framework-ScreenCaptureKit==12.2.2"
+is usually also required, though not always
+
 ## Permissions
 
 On first run, macOS asks you to let your terminal app record the screen, control the computer and monitor input. Allow these in **System Settings > Privacy & Security**, then quit and reopen the terminal.
