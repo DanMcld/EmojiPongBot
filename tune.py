@@ -3,7 +3,7 @@
 
     python3 tune.py --android      (leave out --android for the iPhone's games)
 
-It rebuilds the rally memory, then tries prediction settings against the saved
+It tries prediction settings against the saved
 ball paths and keeps a change only if it would have caught more. It can't judge
 paddle speed or lag: train.py still measures those on the phone.
 """
@@ -24,10 +24,25 @@ GAMES_USED = 12         # the longest games: they hold the fast, difficult bounc
 EARLY = 0.12            # the aim must be right this many seconds before landing
 
 
+def end_of_play(rows):
+    """Older logs carry on into the game-over animation: find where play ended."""
+    before = None                               # (time, height) of the last sighting
+    for i, r in enumerate(rows):
+        x, y = float(r["ball_x"]), float(r["ball_y"])
+        if x <= 0 or r.get("new_frame") == "0" or (before and before[2] == (x, y)):
+            continue
+        t = float(r["time"])
+        if before and t - before[0] > 0.35 and before[1] > 0.9 * float(r["floor"]) + 40 and y < before[1] - 40:
+            return i
+        before = (t, y, (x, y))
+    return len(rows)
+
+
 def read_log(path):
     """-> (rows, frame height), or None if the log is unusable."""
     with open(path, newline="") as f:
         rows = [r for r in csv.DictReader(f) if r.get("region") and r.get("paddle_width")]
+    rows = rows[:end_of_play(rows)]
     if len(rows) < 100:
         return None
     w, h = map(int, rows[0]["region"].split("x"))
@@ -66,17 +81,6 @@ def saved_logs():
     return sorted(pong.RUNS.glob("**/log.csv"), key=lambda p: p.stat().st_mtime)
 
 
-def build_rally():
-    rally, used = pong.Rally(pong.RUNS / "rally.json"), 0
-    rally.games = []
-    for path in saved_logs():
-        log = read_log(path)
-        if log:
-            rally.add([x for _, x in replay(*log)[3]])
-            used += 1
-    return f"Rally memory: {len(rally.games)} games kept from {used} saved logs."
-
-
 def set_up(runs, geometry):             # each worker process needs the same setup
     pong.RUNS = runs
     pong.GEOMETRY.update(geometry)
@@ -107,7 +111,6 @@ def main():
     import train                        # after RUNS, which it reads when imported
     train.STATE = pong.RUNS / "learner.json"
 
-    print(build_rally())
     logs = [log for log in map(read_log, saved_logs()) if log]
     logs = sorted(logs, key=lambda g: float(g[0][-1]["time"]), reverse=True)[:GAMES_USED]
     if not logs:

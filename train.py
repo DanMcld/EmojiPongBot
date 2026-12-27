@@ -25,8 +25,8 @@ import tune
 STATE = pong.RUNS / "learner.json"
 HISTORY = pong.RUNS / "learner_history.jsonl"
 GAMES = pong.RUNS / "games.csv"
-# every game plays the same rally, so one game each is enough to compare settings
-POPULATION, ELITE, GAMES_EACH = 6, 2, 1
+# each game serves a different rally, so every candidate gets two to even out luck
+POPULATION, ELITE, GAMES_EACH = 6, 2, 2
 STORAGE_LIMIT = 5 * 1024 ** 3               # for runs/ and runs_android/ together
 # only for looking into misses: nothing is ever learned from these
 DISPOSABLE = ("log.csv", "miss.png", "last.png")
@@ -117,7 +117,7 @@ class Learner:
     def fit_model(self):
         """Ridge regression on every landing ever logged, cross-validated by game."""
         games = []
-        for path in sorted(pong.RUNS.glob("**/landings.csv")):
+        for path in sorted(pong.RUNS.glob("**/bounces.csv")):
             rows = np.genfromtxt(path, delimiter=",", skip_header=1, ndmin=2)
             if rows.size:
                 rows = rows[np.abs(rows[:, -1]) < 60]     # drop tracking glitches
@@ -198,8 +198,6 @@ def prune(limit=STORAGE_LIMIT, folders=None):
 class Trainer(pong.App):
     def play(self):
         pong.RUNS.mkdir(exist_ok=True)
-        if not (pong.RUNS / "rally.json").exists():
-            print(tune.build_rally())           # learn from the games already saved
         learner = Learner()
         frozen = "--best" in sys.argv
         session = pong.RUNS / time.strftime("session-%Y%m%d-%H%M%S")
@@ -235,7 +233,7 @@ class Trainer(pong.App):
                 print(f"Storage limit reached: freed {freed / 1024 ** 2:.0f} MB of old game files.")
             self.message = (f"Game {number}: {result['hits']} hits"
                             f"{' (picture froze)' if result['stalled'] else ''}. "
-                            f"Memory right {result['recall_right']}/{result['recalled']}. {note}")
+                            f"{note}")
             print(self.message)
             if failures >= 3:
                 self.message = "Three games with no hits: something is wrong. Training stopped."

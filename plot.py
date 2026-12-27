@@ -88,7 +88,7 @@ def load(dataset, runs, game=None, path=None):
     if dataset == CUSTOM:
         table = columns(read_csv(path)) if path else {}
     else:
-        name = "log.csv" if dataset == FRAMES else "landings.csv"
+        name = "log.csv" if dataset == FRAMES else "bounces.csv"
         table = columns(read_csv(runs / game / name)) if game else {}
     for name in MISSING:
         if name in table:
@@ -98,7 +98,7 @@ def load(dataset, runs, game=None, path=None):
 
 def list_games(runs, dataset):
     """Game folders that still have the file this dataset needs, newest first."""
-    name = "log.csv" if dataset == FRAMES else "landings.csv"
+    name = "log.csv" if dataset == FRAMES else "bounces.csv"
     found = [p.parent for p in runs.glob(f"*/{name}")] + [p.parent for p in runs.glob(f"*/*/{name}")]
     found.sort(key=lambda g: (g / name).stat().st_mtime, reverse=True)
     hits = {row.get("folder"): row.get("hits") for row in game_rows(runs)}

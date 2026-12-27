@@ -98,13 +98,13 @@ Press Ctrl+C to stop.
 
 ### Faster improvement
 
-The game serves the same rally every time, so where the ball came down is remembered in `runs_android/rally.json`. The first run builds it from the games already saved, and every game adds to it. After each game, `Memory right 40/42` shows how often it matched. If that stays low on your phone, the rally isn't repeating there.
-
 To fit the prediction settings to your saved games without using the phone:
 
 ```bash
 python3 tune.py --android           # takes a few minutes; run between training sessions
 ```
+
+Calibration (`android.py --calibrate`) still assumes a 45° ball and can put the floor too low, so keep the supplied `android.json`.
 
 ## Graphs
 
@@ -127,9 +127,9 @@ It needs Tkinter (with Homebrew Python, `brew install python-tk`).
 
 ## How it learns
 
+- **Ball angle:** each Android game serves at its own angle, so it is measured during the game.
 - **Reward:** log of the hit count, plus up to 1 point for catching near the middle of the paddle.
-- **Rally memory:** landing positions from earlier games, matched on the last few bounces.
-- **Settings search:** cross-entropy method on aim, deadband and paddle speed, 6 candidates playing 1 game each.
+- **Settings search:** cross-entropy method on aim, deadband and paddle speed, 6 candidates playing 2 games each.
 - **Prediction settings:** fitted to saved games by `tune.py`.
 - **Landing correction:** ridge regression on all logged landings, used only if it cuts error by 5% on held-out games.
 - **Unfair games:** if the picture froze near the end, the game is logged but replayed (up to twice).
@@ -147,7 +147,7 @@ Each game gets its own folder:
 | File | Contents |
 | --- | --- |
 | `log.csv` | Frame-by-frame tracking data |
-| `landings.csv` | Training data for the landing correction |
+| `bounces.csv` | Training data for the landing correction |
 | `miss.png` | The frames leading up to the miss |
 | `last.png` | The final frame (normally the score screen) |
 
@@ -162,7 +162,7 @@ Each game gets its own folder:
 | --- | --- |
 | `emojipong.py` | Tracking, prediction and the iPhone app |
 | `train.py` | Training and progress reports |
-| `tune.py` | Builds the rally memory and fits settings from saved games |
+| `tune.py` | Fits prediction settings from saved games |
 | `android.py` | Android capture, touch and calibration |
 | `fastcapture.py` | Fast screen capture on macOS |
 | `plot.py` | Graphs of the recorded data |
