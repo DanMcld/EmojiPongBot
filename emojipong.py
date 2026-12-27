@@ -182,13 +182,20 @@ class Tracker:
     """
 
     def __init__(self, width, height, paddle):
-        self.W = width
+        self.W, self.H = width, height
         self.px, self.py, self.pw, self.ph = paddle
         k = width / 360
-        self.left, self.right = 23 * k, width - 23 * k
+        # Starting guesses. The screen lines up a few pixels differently from
+        # run to run, so the walls are then learned from the ball (learn_walls).
+        self.left, self.right = 24 * k, width - 24.35 * k
         # measured from real games; the floor is then corrected by watching bounces
         self.top, self.floor = height * 82 / 784, height * 688 / 784
         self.usual_floor = height * 688 / 784
+        # for each wall: the furthest the ball has carried on from, and the
+        # nearest it has turned back from (the left and top ones negated)
+        self.start = {"left": -self.left, "right": self.right, "top": -self.top}
+        self.went = dict.fromkeys(self.start, -np.inf)
+        self.turned = dict.fromkeys(self.start, np.inf)
         self.steps = []             # recent distances moved per game step
         self.floors = []
         self.trail = []             # last four sightings
@@ -261,6 +268,53 @@ class Tracker:
                 self.floors = (self.floors + [seen])[-9:]
                 self.floor = float(np.median(self.floors))
 
+    def note(self, wall, value, turned):
+        """One piece of evidence about a wall; then move the wall to suit it."""
+        k = self.W / 360
+        if abs(value - self.start[wall]) > 3.5 * k:         # nowhere near it
+            return
+        if turned:
+            self.turned[wall] = min(self.turned[wall], value)
+        else:
+            self.went[wall] = max(self.went[wall], value)
+        went, back = self.went[wall], self.turned[wall]
+        if went == -np.inf:
+            line = min(self.start[wall], back - 0.5)
+        elif back < np.inf:     # pinned from both sides: split the difference
+            line = (went + back) / 2
+        else:
+            line = max(self.start[wall], went + 0.3)
+        setattr(self, wall, float(line if wall == "right" else -line))
+
+    def learn_walls(self):
+        """A ball that carries on from x proves the wall is beyond x; one that
+        turns back proves it has crossed. Only clean, whole steps count."""
+        step = self.step()
+        if len(self.trail) < 2 or not step or step < 8:
+            return
+        (xa, ya), (xb, yb) = self.trail[-2:]
+        whole = lambda d, n=1: abs(abs(d) - n * step) < 1.6 * n
+        low = min(ya, yb) > self.H * 0.12   # clear of the notch, which distorts
+        if whole(xb - xa) and whole(yb - ya):
+            if low:
+                self.note(*(("right", xa) if xb > xa else ("left", -xa)), False)
+            if yb < ya:
+                self.note("top", -ya, False)
+        elif abs(xb - xa) < 1 and whole(yb - ya, 2) and low:
+            # went off the side of the screen and came back
+            self.note(*(("right", xa) if xa > self.W / 2 else ("left", -xa)), False)
+        elif abs(yb - ya) < 1 and whole(xb - xa, 2) and ya < self.H / 2:
+            self.note("top", -ya, False)
+        if len(self.trail) < 3:
+            return
+        xo, yo = self.trail[-3]
+        if not all(map(whole, (xa - xo, ya - yo, xb - xa, yb - ya))):
+            return
+        if (xa - xo) * (xb - xa) < 0 and (ya - yo) * (yb - ya) > 0 and low:
+            self.note(*(("right", xa) if xa > xo else ("left", -xa)), True)
+        if (ya - yo) * (yb - ya) < 0 and ya < yo and (xa - xo) * (xb - xa) > 0:
+            self.note("top", -ya, True)
+
     def turn(self, x, y, sx, sy):
         """The game's rule: past a line, head back the other way."""
         if x < self.left:
@@ -279,7 +333,7 @@ class Tracker:
         if abs(abs(dx) - abs(dy)) > 2.5 or abs(dy) <= 3:
             return None                             # bounced somewhere between
         if dt < 0.03:
-            self.steps = (self.steps + [abs(dy)])[-15:]
+            self.steps = (self.steps + [abs(dy)])[-6:]
         return self.turn(x, y, 1 if dx > 0 else -1, 1 if dy > 0 else -1)
 
     def step(self):
@@ -289,10 +343,15 @@ class Tracker:
         near = [v for v in self.steps if abs(v - middle) <= 1.6]
         return float(np.mean(near)) if near else float(middle)
 
-    def play_forward(self, x, y, sx, sy, step, left, right, top, floor):
-        """Where the ball is on the first step that reaches the paddle."""
+    def play_forward(self, x, y, sx, sy, step, left, right, top):
+        """Where the ball is on the step where it meets the paddle.
+
+        The paddle bounce always leaves the ball level with the paddle, and it
+        retraces the same heights on the way down, so contact is the step that
+        lands on the floor line. One step lower is already a miss.
+        """
         for _ in range(2000):
-            if sy > 0 and y >= floor - 1:
+            if sy > 0 and y >= self.floor - step / 2:
                 break
             if x < left:
                 sx = 1
@@ -308,13 +367,21 @@ class Tracker:
         the next, which moves the landing spot a lot. Try the close calls and
         put the paddle where it catches as many of them as possible."""
         outcomes = []                               # (landing x, how likely)
-        for dl, wl in ((0, 2), (-2, 1), (2, 1)):
-            for dt, wt in ((0, 2), (-5, 1), (5, 1)):
-                for df, wf in ((0, 2), (-3, 1), (3, 1)):
-                    landing = self.play_forward(
-                        x, y, sx, sy, step, self.left + dl, self.right - dl,
-                        self.top + dt, self.floor + df)
-                    outcomes.append((landing, wl * wt * wf))
+
+        def close(wall):
+            """The wall, and half a pixel either side if nothing rules it out."""
+            line = getattr(self, wall) * (1 if wall == "right" else -1)
+            tries = [(line, 4)]
+            for other in (line - 0.6, line + 0.6):
+                if self.went[wall] - 0.5 <= other < self.turned[wall] + 0.5:
+                    tries.append((other, 1))
+            return [(v if wall == "right" else -v, w) for v, w in tries]
+
+        for left, wl in close("left"):
+            for right, wr in close("right"):
+                for top, wt in close("top"):
+                    landing = self.play_forward(x, y, sx, sy, step, left, right, top)
+                    outcomes.append((landing, wl * wr * wt))
         likely = outcomes[0][0]
         half, reach = self.pw / 2, self.pw / 2 + (self.radius or 23) - 8
         spots = [likely] + [(a + b) / 2 for a, _ in outcomes for b, _ in outcomes]
@@ -354,6 +421,7 @@ class Tracker:
         self.ball = (t, x, y)
         self.trail = (self.trail + [(x, y)])[-4:]
         self.learn_floor()
+        self.learn_walls()
         if self.dir:
             half = self.pw / 2
             goal = float(np.clip(self.predict(), half, self.W - half))
