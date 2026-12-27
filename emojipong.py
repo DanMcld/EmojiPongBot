@@ -136,6 +136,26 @@ def find_screen(img):
     return int(x), int(y), int(w), int(h)
 
 
+class Follower:
+    """Keeps the real paddle where we want it, even if it drifts from the mouse."""
+
+    def __init__(self):
+        self.bias = 0.0           # how far the mouse must be from the paddle
+        self.wanted, self.since = None, 0.0
+        self.seen = None
+
+    def update(self, t, wanted, paddle_x):
+        previous, self.seen = self.seen, paddle_x
+        if self.wanted is None or abs(wanted - self.wanted) > 1:
+            self.wanted, self.since = wanted, t
+        elif (paddle_x is not None and previous is not None and t - self.since > 0.15
+              and abs(paddle_x - previous) < 3 and abs(wanted - paddle_x) > 5):
+            # it has had time to arrive and has stopped, but in the wrong place
+            self.bias = float(np.clip(self.bias + wanted - paddle_x, -90, 90))
+            self.since = t
+        return wanted + self.bias
+
+
 def reflect(x, lo, hi):
     """Fold a straight-line x position back between two walls."""
     span = hi - lo
@@ -165,9 +185,7 @@ class Tracker:
         self.W = width
         self.px, self.py, self.pw, self.ph = paddle
         k = width / 360
-        # Fitted to every wall bounce in a full game: the ball carried on from
-        # x = 24.2 and 335.7, and turned back from 336.
-        self.left, self.right = 24.15 * k, width - 24.15 * k
+        self.left, self.right = 23 * k, width - 23 * k
         # measured from real games; the floor is then corrected by watching bounces
         self.top, self.floor = height * 82 / 784, height * 688 / 784
         self.usual_floor = height * 688 / 784
@@ -192,9 +210,7 @@ class Tracker:
             if r0 and (x <= 1 or x + w >= self.W - 1) and abs(h - 2 * r0) < 0.3 * r0 and w >= 5:
                 squareish, r = True, r0
                 centre = x + w - r0 if x <= 1 else x + r0
-            # Nothing in the paddle's row counts: a shrunken paddle looks just
-            # like a ball, and the real ball has been missed if it gets there.
-            if squareish and y + h / 2 < self.py:
+            if squareish and y + h / 2 < self.py + self.ph:
                 found.append((centre, y + h / 2, r))
         previous, self.previous = self.previous, found
         # Only things that moved: score text and pictures stay put.
@@ -273,15 +289,10 @@ class Tracker:
         near = [v for v in self.steps if abs(v - middle) <= 1.6]
         return float(np.mean(near)) if near else float(middle)
 
-    def play_forward(self, x, y, sx, sy, step, left, right, top):
-        """Where the ball is on the step where it meets the paddle.
-
-        The paddle bounce always leaves the ball level with the paddle, and it
-        retraces the same heights on the way down, so contact is the step that
-        lands on the floor line. One step lower is already a miss.
-        """
+    def play_forward(self, x, y, sx, sy, step, left, right, top, floor):
+        """Where the ball is on the first step that reaches the paddle."""
         for _ in range(2000):
-            if sy > 0 and y >= self.floor - step / 2:
+            if sy > 0 and y >= floor - 1:
                 break
             if x < left:
                 sx = 1
@@ -297,11 +308,13 @@ class Tracker:
         the next, which moves the landing spot a lot. Try the close calls and
         put the paddle where it catches as many of them as possible."""
         outcomes = []                               # (landing x, how likely)
-        for dl, wl in ((0, 4), (-1, 1), (1, 1)):
-            for dt, wt in ((0, 4), (-1, 1), (1, 1)):
-                landing = self.play_forward(x, y, sx, sy, step, self.left + dl,
-                                            self.right - dl, self.top + dt)
-                outcomes.append((landing, wl * wt))
+        for dl, wl in ((0, 2), (-2, 1), (2, 1)):
+            for dt, wt in ((0, 2), (-5, 1), (5, 1)):
+                for df, wf in ((0, 2), (-3, 1), (3, 1)):
+                    landing = self.play_forward(
+                        x, y, sx, sy, step, self.left + dl, self.right - dl,
+                        self.top + dt, self.floor + df)
+                    outcomes.append((landing, wl * wt * wf))
         likely = outcomes[0][0]
         half, reach = self.pw / 2, self.pw / 2 + (self.radius or 23) - 8
         spots = [likely] + [(a + b) / 2 for a, _ in outcomes for b, _ in outcomes]
@@ -472,6 +485,7 @@ class App:
                 tracker.last_seen = time.monotonic()
                 self.message = f"Playing ({method}, {aligned})..."
                 log = ["time,ball_x,ball_y,dir_x,dir_y,target,finger,paddle_x,grab_ms,detect_ms,paddle_width,floor,mouse,radius,region,step"]
+                follower = Follower()
                 film, frames, missed = deque(maxlen=60), 0, False
                 finger = tracker.target
                 before = start = time.monotonic()
@@ -489,7 +503,8 @@ class App:
                     move = float(np.clip(target - finger, -limit, limit))
                     if abs(move) >= 0.5:
                         finger += move
-                    end = (left + finger * k, y)      # the paddle follows 1:1
+                    aim = follower.update(now, finger, measured[0] if measured else None)
+                    end = (left + aim * k, y)
                     if abs(end[0] - pos[0]) >= 0.5:
                         glide(pos, end, step=40, delay=0.001)
                         pos = end
@@ -505,7 +520,7 @@ class App:
                     log.append(f"{now - start:.3f},{bx:.1f},{by:.1f},{dx},{dy},{target:.0f},"
                                f"{finger:.0f},{measured[0] if measured else -1:.0f},"
                                f"{(now - asked) * 1000:.0f},{(detected - now) * 1000:.0f},"
-                               f"{tracker.pw:.0f},{tracker.floor:.0f},{finger:.0f},"
+                               f"{tracker.pw:.0f},{tracker.floor:.0f},{aim:.0f},"
                                f"{tracker.radius or 0:.0f},{w}x{h},{tracker.step() or 0:.1f}")
                     if now - tracker.last_seen > LOST_AFTER:
                         self.message = "Lost the ball (game over?). See pong_debug.png"
