@@ -7,12 +7,15 @@ Pick a phone, a set of data and what to put on each axis; the graph redraws as
 you choose. "Open a CSV file" plots any other log.
 """
 import csv
+import functools
 import json
 import math
 import os
 import subprocess
 import sys
+import time
 import tkinter as tk
+import zipfile
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -82,6 +85,13 @@ def game_seconds(row, runs):
     log = runs / row["folder"] / "log.csv" if row.get("folder") else None
     if not (log and log.is_file()):
         return math.nan
+    stat = log.stat()
+    return log_seconds(log, stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=None)
+def log_seconds(log, changed, size):
+    """Length of one log. changed and size make an edited log be read again."""
     times = [number(frame.get("time")) for frame in read_csv(log)]
     times = [t for t in times if t is not None and math.isfinite(t)]
     return max(times) - min(times) if times else math.nan
@@ -117,6 +127,61 @@ def game_folder(row, runs):
     return folder if folder and folder.is_dir() else None
 
 
+def pick_games(rows, runs, last, wanted):
+    """Choose games to export from the last `last` played.
+
+    wanted is {"best"/"worst"/"middle": how many}. A game is only picked once.
+    -> ([(kind, folder, hits)], number of those games that have no folder)
+    """
+    pool, seen, gone = [], set(), 0
+    for row in reversed(rows[-last:]):          # newest first, so it wins a tie
+        folder, hits = game_folder(row, runs), number(row.get("hits"))
+        inside = folder and runs.resolve() in folder.resolve().parents
+        if not inside:
+            gone += 1
+        elif hits is not None and math.isfinite(hits) and folder not in seen:
+            seen.add(folder)
+            pool.append((folder, hits))
+    pool.sort(key=lambda game: game[1], reverse=True)
+    left, chosen = list(range(len(pool))), []  # positions in the ranking
+    for kind in ("best", "worst", "middle"):
+        if kind == "best":
+            order = left
+        elif kind == "worst":
+            order = left[::-1]
+        else:
+            order = sorted(left, key=lambda i: abs(i - (len(pool) - 1) / 2))
+        take = order[:wanted.get(kind, 0)]
+        chosen += [(kind, *pool[i]) for i in take]
+        left = [i for i in left if i not in take]
+    return chosen, gone
+
+
+def write_zip(path, chosen):
+    """Zip the chosen game folders straight into best/, worst/ and middle/.
+
+    Session folders are left out. Games from different sessions that share a
+    name are numbered -2, -3, ... so they don't overwrite each other.
+    """
+    path = Path(path)
+    part = path.with_name(path.name + ".part")  # no half-written zip if it fails
+    try:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as zipped:
+            used = set()
+            for kind, folder, _ in chosen:
+                name, copy = folder.name, 2
+                while (kind, name.lower()) in used:
+                    name, copy = f"{folder.name}-{copy}", copy + 1
+                used.add((kind, name.lower()))
+                for file in sorted(folder.rglob("*")):
+                    if file.is_file() and file.resolve() not in (path.resolve(), part.resolve()):
+                        inside = file.relative_to(folder)
+                        zipped.write(file, Path(kind, name, inside))
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def open_folder(folder):
     """Show a folder in the system's file manager."""
     if sys.platform == "win32":
@@ -133,6 +198,13 @@ def duration(seconds):
     if hours:
         return f"{hours}h {minutes}m {secs}s"
     return f"{minutes}m {secs}s" if minutes else f"{seconds:.1f}s"
+
+
+def duration_words(seconds):
+    """A refresh interval, such as 2m 30s."""
+    minutes, secs = divmod(seconds, 60)
+    return " ".join(part for part in (f"{minutes}m" if minutes else "",
+                                      f"{secs}s" if secs else "") if part)
 
 
 def describe(table, rows, i, runs, window):
@@ -250,6 +322,19 @@ def shade_generations(axes, across, generations, x):
         axes.axvspan(left, right, color="0.9", linewidth=0, zorder=0)
 
 
+def zoom(figure, px, py, scale):
+    """Shrink (scale < 1) or grow the view, keeping what is under (px, py) still."""
+    views = []
+    for axes in figure.axes:            # work every view out before changing any
+        box = axes.bbox
+        corners = [(px + (a - px) * scale, py + (b - py) * scale)
+                   for a, b in ((box.x0, box.y0), (box.x1, box.y1))]
+        views.append((axes, axes.transData.inverted().transform(corners)))
+    for axes, ((left, bottom), (right, top)) in views:
+        axes.set_xlim(left, right)
+        axes.set_ylim(bottom, top)
+
+
 def draw(axes, table, x, ys, chart, window):
     """Draw the chosen columns. x may be None, meaning the row number."""
     clear(axes)
@@ -314,6 +399,8 @@ class App:
     def __init__(self, root):
         self.root, self.table, self.games, self.path = root, {}, {}, None
         self.rows, self.points, self.tip, self.hovered = [], [], None, None
+        self.full, self.timer, self.dragging = [], None, False
+        self.grab = None             # where a middle-button pan started
         root.title("Autoplayer graphs")
         root.geometry("1100x700")
 
@@ -331,8 +418,7 @@ class App:
 
         label("Phone")
         self.phone = combo(list(PHONES), self.change_data)
-        # start on whichever phone has been used
-        self.phone.set(next((n for n, p in PHONES.items() if game_rows(p)), "iPhone"))
+        self.phone.set("Android")
         label("Data")
         self.dataset = combo(list(DEFAULT_VIEW), self.change_data)
         self.dataset.set(GAMES)
@@ -359,8 +445,20 @@ class App:
         ttk.Spinbox(panel, from_=1, to=500, textvariable=self.window).pack(fill="x")
         self.window.trace_add("write", lambda *_: self.redraw())
 
-        ttk.Button(panel, text="Reload data", command=self.change_data).pack(fill="x", pady=(14, 4))
-        ttk.Button(panel, text="Save graph...", command=self.save).pack(fill="x")
+        ttk.Button(panel, text="Reload data", command=self.reload).pack(fill="x", pady=(14, 4))
+        self.auto = tk.BooleanVar(value=False)
+        ttk.Checkbutton(panel, text="Auto-refresh data", variable=self.auto,
+                        command=self.schedule).pack(anchor="w")
+        self.every = 60             # seconds between refreshes
+        self.every_text = ttk.Label(panel, text=f"Every {duration_words(self.every)}")
+        self.every_text.pack(anchor="w")
+        slider = ttk.Scale(panel, from_=10, to=600, command=self.set_every)
+        slider.set(self.every)
+        slider.pack(fill="x")
+        self.status = ttk.Label(panel, text="")
+        self.status.pack(anchor="w")
+        ttk.Button(panel, text="Save graph...", command=self.save).pack(fill="x", pady=(4, 0))
+        ttk.Button(panel, text="Export games...", command=self.export_menu).pack(fill="x", pady=(4, 0))
 
         right = ttk.Frame(root)
         right.pack(side="left", fill="both", expand=True)
@@ -370,6 +468,8 @@ class App:
         self.toolbar = NavigationToolbar2Tk(self.canvas, right)     # zoom and pan
         self.canvas.mpl_connect("motion_notify_event", self.hover)
         self.canvas.mpl_connect("button_press_event", self.click)
+        self.canvas.mpl_connect("scroll_event", self.scroll)
+        self.canvas.mpl_connect("button_release_event", self.release)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.change_data()
 
@@ -407,6 +507,181 @@ class App:
         self.window.set(str(window))        # this redraws
         self.redraw()
 
+    def reload(self, auto=False):
+        """Read the data again, keeping every choice and any zoom or pan."""
+        dataset, runs = self.dataset.get(), PHONES[self.phone.get()]
+        per_game = dataset in (FRAMES, LANDINGS)
+        rows = []
+        try:
+            games = list_games(runs, dataset) if per_game else {}
+            # match on the folder: the label changes as the hit count does
+            chosen = self.games.get(self.game.get())
+            label = next((text for text, key in games.items() if key == chosen),
+                         next(iter(games), ""))
+            table = load(dataset, runs, games.get(label), self.path, rows)
+        except (OSError, ValueError, KeyError, csv.Error) as error:
+            # often a file caught half-written, so keep the graph that's there
+            self.status.config(text=f"Reload failed {time.strftime('%H:%M:%S')}")
+            if not auto:
+                messagebox.showerror("Couldn't read the data", str(error))
+            return
+        if auto and self.table and not table:
+            return
+
+        view, full = self.view(), self.full
+        x, ys = self.x.get(), [self.y.get(i) for i in self.y.curselection()]
+        scrolled = self.y.yview()[0]
+        old_unit = self.unit()
+        self.games, self.rows, self.table = games, rows, table
+        self.game.config(values=list(games))
+        self.game.set(label)
+        names = list(table)
+        self.x.config(values=names)
+        self.x.set(x if x in names else "")
+        self.y.delete(0, "end")
+        for i, name in enumerate(names):
+            self.y.insert("end", name)
+            if name in ys:
+                self.y.selection_set(i)
+        self.y.yview_moveto(scrolled)
+        self.redraw()
+        self.restore(view, full, old_unit / self.unit())
+        self.status.config(text=f"Reloaded {time.strftime('%H:%M:%S')}")
+
+    def view(self):
+        """The limits of each axis as they are now."""
+        return [(axes.get_xlim(), axes.get_ylim()) for axes in self.figure.axes]
+
+    def unit(self):
+        """Seconds in one step of cumulative_time."""
+        totals = self.table.get("cumulative_seconds")
+        return time_unit(totals[-1])[1] if totals else 1
+
+    def restore(self, view, full, rescale):
+        """Put back a zoom or pan. An untouched view is left to fit the new data."""
+        untouched = len(view) == len(full) and all(
+            math.isclose(a, b) for now, then in zip(view, full)
+            for new, old in zip(now, then) for a, b in zip(new, old))
+        if untouched or len(view) != len(self.figure.axes):
+            return
+        self.toolbar.push_current()         # the full view, for the Home button
+        ys = [self.y.get(i) for i in self.y.curselection()]
+        for axes, (across, up) in zip(self.figure.axes, view):
+            # cumulative_time may have moved from, say, minutes to hours
+            if self.x.get() == "cumulative_time":
+                across = [v * rescale for v in across]
+            timed = axes.get_label() == "time" or all(y in CUMULATIVE for y in ys)
+            if timed and "cumulative_time" in ys:
+                up = [v * rescale for v in up]
+            axes.set_xlim(across)
+            axes.set_ylim(up)
+        self.toolbar.push_current()
+        self.canvas.draw_idle()
+
+    def set_every(self, value):
+        seconds = 10 * round(float(value) / 10)
+        if seconds != self.every:
+            self.every = seconds
+            self.every_text.config(text=f"Every {duration_words(seconds)}")
+            self.schedule()
+
+    def schedule(self):
+        """Start, restart or stop the auto-refresh countdown."""
+        if self.timer:
+            self.root.after_cancel(self.timer)
+        self.timer = (self.root.after(self.every * 1000, self.auto_reload)
+                      if self.auto.get() else None)
+
+    def auto_reload(self):
+        self.timer = None
+        try:
+            if not self.dragging:       # don't pull the graph from under a drag
+                self.reload(auto=True)
+        finally:
+            self.schedule()
+
+    def release(self, event):
+        self.dragging = False
+        if self.grab and event.button == 2:
+            self.grab = None
+            self.toolbar.push_current()         # lets Back undo the pan
+
+    def export_menu(self):
+        """A window for zipping up the best, worst and middle recent games."""
+        phone = self.phone.get()
+        runs = PHONES[phone]
+        try:
+            rows = game_rows(runs)
+        except (OSError, ValueError, csv.Error) as error:
+            return messagebox.showerror("Couldn't read the games", str(error))
+        if not rows:
+            return messagebox.showinfo("Nothing to export", f"No {phone} games recorded yet.")
+
+        menu = tk.Toplevel(self.root)
+        menu.title(f"Export {phone} games")
+        menu.transient(self.root)
+        menu.resizable(False, False)
+        body = ttk.Frame(menu, padding=12)
+        body.pack(fill="both", expand=True)
+
+        def slider(row, column, most, start, variable):
+            variable.set(start)
+            tk.Scale(body, from_=1, to=most, orient="horizontal", length=220,
+                     variable=variable, command=lambda _: preview()).grid(
+                         row=row, column=column, sticky="ew")
+
+        ticks, counts, ready = {}, {}, set()
+        for i, kind in enumerate(("best", "worst", "middle")):
+            ticks[kind], counts[kind] = tk.BooleanVar(value=kind == "best"), tk.IntVar()
+            ttk.Checkbutton(body, text=kind.capitalize(), variable=ticks[kind],
+                            command=lambda: preview()).grid(row=i, column=0, sticky="w")
+            slider(i, 1, 5, 1, counts[kind])
+        ttk.Label(body, text="From the last\n... games").grid(row=3, column=0, sticky="w")
+        last = tk.IntVar()
+        slider(3, 1, len(rows), min(30, len(rows)), last)
+        summary = ttk.Label(body, wraplength=320)
+        ready.add("summary")
+        summary.grid(row=4, column=0, columnspan=2, sticky="w", pady=8)
+
+        def picked():
+            wanted = {kind: counts[kind].get() for kind in ticks if ticks[kind].get()}
+            return pick_games(rows, runs, last.get(), wanted)
+
+        def preview():
+            if "summary" not in ready:          # sliders call this while being built
+                return
+            chosen, gone = picked()
+            text = "; ".join(
+                f"{kind}: {', '.join(f'{h:g}' for k, _, h in chosen if k == kind)} hits"
+                for kind in ticks if any(k == kind for k, _, _ in chosen))
+            text = f"{len(chosen)} game(s) to export. {text}"
+            if gone:
+                text += f"\n{gone} of the last {last.get()} have no folder and are left out."
+            summary.config(text=text)
+
+        def export():
+            chosen, _ = picked()
+            if not chosen:
+                return messagebox.showinfo("Nothing to export", "Tick at least one box, "
+                                           "and check those games still have folders.",
+                                           parent=menu)
+            path = filedialog.asksaveasfilename(
+                parent=menu, defaultextension=".zip",
+                initialfile=f"{phone.lower()}-games-{time.strftime('%Y-%m-%d_%H-%M-%S')}.zip",
+                filetypes=[("Zip file", "*.zip")])
+            if not path:
+                return
+            try:
+                write_zip(path, chosen)
+            except (OSError, ValueError, zipfile.BadZipFile) as error:
+                return messagebox.showerror("Couldn't export", str(error), parent=menu)
+            menu.destroy()
+            messagebox.showinfo("Exported", f"Saved {len(chosen)} game(s) to\n{path}")
+
+        ttk.Button(body, text="Export...", command=export).grid(row=5, column=1, sticky="e")
+        ttk.Button(body, text="Cancel", command=menu.destroy).grid(row=5, column=0, sticky="w")
+        preview()
+
     def open_file(self):
         path = filedialog.askopenfilename(filetypes=[("CSV files", "*.csv"), ("All files", "*")])
         if path:
@@ -438,6 +713,8 @@ class App:
         except ValueError:          # half-typed
             return
         self.points, self.tip, self.hovered = [], None, None
+        self.grab = None
+        self.toolbar.update()       # forget the last graph's zoom history
         if self.table and names:
             draw(self.axes, self.table, x, names, self.chart.get(), window)
             self.axes.set_title(self.title())
@@ -450,6 +727,7 @@ class App:
             self.axes.text(0.5, 0.5, why, ha="center", va="center", transform=self.axes.transAxes)
         if self.table and names:
             self.axes.set_axis_on()
+        self.full = self.view()
         self.canvas.draw_idle()
 
     def hit_points(self, x, names):
@@ -469,7 +747,31 @@ class App:
                           for (px, py), point in zip(spots, self.points)), key=lambda p: p[0])
         return point if far <= 6 * self.figure.dpi / 100 and event.inaxes else None
 
+    def start_pan(self, event):
+        """Remember the view as it was when the middle button went down."""
+        if not (event.inaxes and self.table):
+            return
+        if self.tip:
+            self.tip.remove()
+        self.tip = self.hovered = None
+        views = [(axes, axes.transData.inverted().frozen(), axes.bbox.get_points().copy())
+                 for axes in self.figure.axes]
+        self.grab = (event.x, event.y, views)
+        if self.toolbar._nav_stack() is None:
+            self.toolbar.push_current()         # so Home returns to the full graph
+
+    def pan(self, event):
+        """Move the graph with the mouse."""
+        x, y, views = self.grab
+        for axes, to_data, corners in views:
+            (left, bottom), (right, top) = to_data.transform(corners - (event.x - x, event.y - y))
+            axes.set_xlim(left, right)
+            axes.set_ylim(bottom, top)
+        self.canvas.draw_idle()
+
     def hover(self, event):
+        if self.grab:
+            return self.pan(event)
         point = self.point_at(event)
         row = point[0] if point else None
         if row == self.hovered:
@@ -493,10 +795,27 @@ class App:
             self.tip.set_in_layout(False)       # don't resize the graph to fit it
         self.canvas.draw_idle()
 
+    def scroll(self, event):
+        """Wheel up zooms in on the mouse, wheel down zooms back out."""
+        if not (event.inaxes and self.table and event.step):
+            return
+        if self.tip:
+            self.tip.remove()
+        self.tip = self.hovered = None
+        if self.toolbar._nav_stack() is None:
+            self.toolbar.push_current()         # so Home returns to the full graph
+        zoom(self.figure, event.x, event.y, 0.8 if event.step > 0 else 1.25)
+        self.toolbar.push_current()
+        self.canvas.draw_idle()
+
     def click(self, event):
+        self.dragging = True
+        if event.button == 2:           # middle button: pan, whatever the toolbar mode
+            return self.start_pan(event)
         point = self.point_at(event)
         if not point or event.button != 1 or self.toolbar.mode:     # zooming or panning
             return
+        self.dragging = False
         folder = game_folder(self.rows[point[0]], PHONES[self.phone.get()])
         if not folder:
             return messagebox.showinfo("Folder not found", "That game's folder is no longer there.")
