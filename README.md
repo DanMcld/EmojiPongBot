@@ -96,6 +96,25 @@ python3 android.py --report         # progress
 
 Press Ctrl+C to stop.
 
+## Graphs
+
+```bash
+python3 plot.py
+```
+
+Choose a phone, what data to look at and what to put on each axis; the graph redraws as you go.
+
+| Data | What you can see |
+| --- | --- |
+| All training games | Hits and other results per game, with a rolling average |
+| Training generations | Whether the settings search is still improving |
+| One game: frame by frame | Ball, target and paddle positions over time |
+| One game: landing predictions | How far off the predicted landing spot was |
+
+**Open a CSV file** plots any other log. Zoom and pan with the toolbar under the graph. **Save graph** writes a PNG, PDF or SVG.
+
+It needs Tkinter (with Homebrew Python, `brew install python-tk`).
+
 ## How it learns
 
 - **Reward:** log of the hit count, plus up to 1 point for catching near the middle of the paddle.
@@ -133,6 +152,7 @@ Each game gets its own folder:
 | `train.py` | Training and progress reports |
 | `android.py` | Android capture, touch and calibration |
 | `fastcapture.py` | Fast screen capture on macOS |
+| `plot.py` | Graphs of the recorded data |
 
 ## Disclaimer
 
