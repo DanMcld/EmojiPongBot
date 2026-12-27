@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
@@ -14,14 +15,16 @@ import numpy as np
 
 TOGGLE_KEY = 61        # macOS key code: Right Option.  (60 = Right Shift, 97 = F6)
 STOP_KEY = 53          # Esc
-DEBUG_FILE = Path(__file__).resolve().parent / "pong_debug.png"
-LOG_FILE = DEBUG_FILE.with_name("pong_log.csv")
-MAX_SPEED = 4000       # fastest paddle movement, frame pixels per second
-FILM_FILE = DEBUG_FILE.with_name("pong_miss.png")
+RUNS = Path(__file__).resolve().parent / "runs"   # every game gets its own folder
 WIDTH = 360            # frames are shrunk to this width for speed
 THRESHOLD = 70         # how different from the background counts as an object
 LOST_AFTER = 2.0       # seconds without a moving ball = game over
 TEST = "--test" in sys.argv   # just sweep the paddle left and right
+# settings the trainer is allowed to tune
+DEFAULTS = {"aim": 0.0, "left": 0.0, "right": 0.0, "top": 0.0, "floor": 0.0,
+            "spread": 0.6, "deadband": 6.0, "max_speed": 4000.0}
+FEATURES = ["bias", "dir_x", "dir_y", "step", "ball_x", "ball_y", "dx_x", "width", "predicted"]
+tracker_width = WIDTH
 
 
 _last = [0.0, 0.0]
@@ -71,6 +74,14 @@ def press(point):
     time.sleep(0.25)          # long enough not to count as a double-click
     mouse("down", point)
     time.sleep(0.08)
+
+
+def click(point):
+    mouse("move", point)
+    time.sleep(0.05)
+    mouse("down", point)
+    time.sleep(0.08)
+    mouse("up", point)
 
 
 def glide(start, end, step=12, delay=0.004):
@@ -181,15 +192,18 @@ class Tracker:
     one step, which is about 40 pixels when the game gets fast.
     """
 
-    def __init__(self, width, height, paddle):
+    def __init__(self, width, height, paddle, params=None, model=None):
         self.W, self.H = width, height
         self.px, self.py, self.pw, self.ph = paddle
         k = width / 360
+        self.p = dict(DEFAULTS, **(params or {}))
+        self.model = model          # learned correction weights, or None
+        self.features = None
         # Starting guesses. The screen lines up a few pixels differently from
         # run to run, so the walls are then learned from the ball (learn_walls).
-        self.left, self.right = 24 * k, width - 24.35 * k
+        self.left, self.right = (24 + self.p["left"]) * k, width - (24.35 - self.p["right"]) * k
         # measured from real games; the floor is then corrected by watching bounces
-        self.top, self.floor = height * 82 / 784, height * 688 / 784
+        self.top, self.floor = height * 82 / 784 + self.p["top"], height * 688 / 784
         self.usual_floor = height * 688 / 784
         # for each wall: the furthest the ball has carried on from, and the
         # nearest it has turned back from (the left and top ones negated)
@@ -351,7 +365,7 @@ class Tracker:
         lands on the floor line. One step lower is already a miss.
         """
         for _ in range(2000):
-            if sy > 0 and y >= self.floor - step / 2:
+            if sy > 0 and y >= self.floor + self.p["floor"] - step / 2:
                 break
             if x < left:
                 sx = 1
@@ -372,7 +386,8 @@ class Tracker:
             """The wall, and half a pixel either side if nothing rules it out."""
             line = getattr(self, wall) * (1 if wall == "right" else -1)
             tries = [(line, 4)]
-            for other in (line - 0.6, line + 0.6):
+            spread = self.p["spread"]
+            for other in (line - spread, line + spread):
                 if self.went[wall] - 0.5 <= other < self.turned[wall] + 0.5:
                     tries.append((other, 1))
             return [(v if wall == "right" else -v, w) for v, w in tries]
@@ -407,6 +422,7 @@ class Tracker:
         return reflect(x + sx * distance, self.left, self.right)
 
     def update(self, frame, t):
+        self.features = None
         found = self.find_ball(frame, t)
         if not found:
             return self.target
@@ -424,12 +440,236 @@ class Tracker:
         self.learn_walls()
         if self.dir:
             half = self.pw / 2
-            goal = float(np.clip(self.predict(), half, self.W - half))
-            if abs(goal - self.target) > 6:         # ignore tiny wobbles
+            physics = self.predict()
+            sx, sy = self.dir
+            self.features = (1.0, sx, sy, (self.step() or 0) / 55, x / self.W, y / self.H,
+                             sx * x / self.W, self.pw / self.W, physics / self.W)
+            if self.model is not None:
+                physics += float(np.clip(np.dot(self.model, self.features), -20, 20))
+            goal = float(np.clip(physics, half, self.W - half))
+            if abs(goal - self.target) > self.p["deadband"]:        # ignore tiny wobbles
                 self.target = goal
         half = self.pw / 2
         self.target = float(np.clip(self.target, half, self.W - half))
         return self.target
+
+
+def find_play_again(img):
+    """Centre of the game-over screen's wide black button -> (x, y) or None."""
+    H, W = img.shape[:2]
+    mask = (img[:, :, :3].max(axis=2) < 45).astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    for x, y, w, h, area in stats[1:n]:
+        if (w > 0.55 * W and 4.5 < w / h < 9.5 and area > 0.75 * w * h
+                and 0.68 * H < y + h / 2 < 0.94 * H):
+            white = (img[y:y + h, x:x + w, :3].min(axis=2) > 110).mean()
+            if 0.008 < white < 0.2:          # it has a white label
+                return int(x + w / 2), int(y + h / 2)
+    return None
+
+
+class Landings:
+    """Watches each time the ball comes down to the paddle. This is the reward
+    signal (hit or not, and how centred) and the training data for the model."""
+
+    def __init__(self):
+        self.hits, self.centring, self.samples = 0, [], []
+        self.fall, self.pending, self.times = None, [], []
+
+    def update(self, t, tracker, finger):
+        if not tracker.ball or tracker.ball[0] != t or not tracker.dir:
+            return
+        _, x, y = tracker.ball
+        dx, dy = tracker.dir
+        step = max(tracker.step() or 0, 12)
+        if dy > 0:
+            if y > tracker.floor - max(3 * step, 100):
+                self.fall = (t, x, y, dx, finger)
+            elif tracker.features is not None:
+                self.pending.append(tracker.features)
+            return
+        if tracker.features is not None and not self.fall:
+            self.pending.append(tracker.features)
+        if self.fall and t - self.fall[0] < 0.5 and y > tracker.floor - max(6 * step, 220):
+            _, fx, fy, fdx, at = self.fall
+            actual = reflect(fx + fdx * max(tracker.floor - fy, 0), tracker.left, tracker.right)
+            reach = tracker.pw / 2 + (tracker.radius or 23)
+            self.hits += 1
+            self.times.append(t)
+            self.centring.append(1 - min(abs(at - actual) / reach, 1))
+            self.close(actual)
+
+    def close(self, actual):
+        """Label every prediction made on the way down with where it really landed."""
+        self.samples += [(*f, actual - f[-1] * tracker_width) for f in self.pending]
+        self.pending, self.fall = [], None
+
+    def missed(self):
+        if self.fall:                       # it came down and never went back up
+            _, fx, fy, fdx, _ = self.fall
+            self.close(float(np.clip(fx + fdx * 30, 0, tracker_width)))
+
+
+def play_game(capture, region, size, stop, out, params=None, model=None):
+    """Play one game, write everything about it into the folder `out`, and
+    return a summary."""
+    p = dict(DEFAULTS, **(params or {}))
+    left, top, w, h = region
+    k = w / size[0]                     # screen points per frame pixel
+    out.mkdir(parents=True, exist_ok=False)
+    frame = capture()
+    paddle = find_paddle(frame)
+    result = {"hits": 0, "seconds": 0.0, "centring": 0.0, "stalled": False, "ended": "no_paddle"}
+    if not paddle:
+        cv2.imwrite(str(out / "last.png"), frame)
+        return result
+    tracker = Tracker(size[0], size[1], paddle, p, model)
+    y = top + (paddle[1] + paddle[3] / 2) * k
+    pos = (left + tracker.target * k, y)
+    log = ["time,ball_x,ball_y,dir_x,dir_y,target,finger,paddle_x,grab_ms,detect_ms,"
+           "paddle_width,floor,mouse,radius,region,step,hits,new_frame"]
+    landings, follower = Landings(), Follower()
+    film, miss_film = deque(maxlen=60), []
+    finger, frames = tracker.target, 0
+    stalls = []                         # when the picture froze during play
+    before = start = fresh = time.monotonic()
+    result["ended"] = "stopped"
+    try:
+        press(pos)                      # grab the paddle and hold it
+        tracker.last_seen = before = start = fresh = time.monotonic()
+        while not stop.is_set():
+            asked = time.monotonic()
+            previous, frame = frame, capture()
+            now = time.monotonic()
+            new = frame is not previous
+            if new:
+                if now - fresh > 0.25:
+                    stalls.append(now - start)
+                fresh = now
+            frames += 1
+            if frames % 4 == 0 and find_play_again(frame):
+                result["ended"] = "gameover"
+                break
+            measured = measure_paddle(frame, paddle, finger, tracker.pw)
+            if measured:
+                tracker.resize_paddle(measured[1])
+            target = tracker.update(frame, now) if new else tracker.target
+            target = float(np.clip(target + p["aim"], tracker.pw / 2, size[0] - tracker.pw / 2))
+            detected = time.monotonic()
+            limit = p["max_speed"] * min(now - before, 0.05)
+            before = now
+            move = float(np.clip(target - finger, -limit, limit))
+            if abs(move) >= 0.5:
+                finger += move
+            aim = follower.update(now, finger, measured[0] if measured else None)
+            end = (left + aim * k, y)
+            if abs(end[0] - pos[0]) >= 0.5:
+                glide(pos, end, step=40, delay=0.001)
+                pos = end
+            landings.update(now, tracker, measured[0] if measured else finger)
+            film.append((now - start, frame, finger))
+            if tracker.ball and tracker.ball[0] == now and tracker.ball[2] > tracker.floor + 8:
+                miss_film = list(film)  # the last one of these is the real miss
+            bx, by = tracker.ball[1:] if tracker.ball else (-1, -1)
+            dx, dy = tracker.dir or (0, 0)
+            log.append(f"{now - start:.3f},{bx:.1f},{by:.1f},{dx},{dy},{target:.0f},"
+                       f"{finger:.0f},{measured[0] if measured else -1:.0f},"
+                       f"{(now - asked) * 1000:.0f},{(detected - now) * 1000:.0f},"
+                       f"{tracker.pw:.0f},{tracker.floor:.0f},{aim:.0f},"
+                       f"{tracker.radius or 0:.0f},{w}x{h},{tracker.step() or 0:.1f},"
+                       f"{landings.hits},{int(new)}")
+            # allow longer for the first serve
+            if now - tracker.last_seen > (LOST_AFTER if tracker.ball else 3 * LOST_AFTER):
+                result["ended"] = "lost"
+                break
+            time.sleep(0.004)
+    finally:
+        mouse("up", pos)
+        landings.missed()
+        end_t = (landings.times[-1] - start) if landings.times else 0.0
+        result.update(
+            hits=landings.hits, seconds=round(time.monotonic() - start, 1),
+            centring=round(float(np.mean(landings.centring)) if landings.centring else 0.0, 3),
+            # a frozen picture around the last hit means the miss wasn't our fault
+            stalled=any(s > end_t - 1.0 for s in stalls))
+        (out / "log.csv").write_text("\n".join(log))
+        rows = [",".join(FEATURES + ["residual"])]
+        rows += [",".join(f"{v:.4f}" for v in s) for s in landings.samples]
+        (out / "landings.csv").write_text("\n".join(rows))
+        save_film(miss_film or list(film), out / "miss.png")
+        cv2.imwrite(str(out / "last.png"), frame)
+    return result
+
+
+def prepare(box, stop):
+    """Get from wherever we are to a fresh game, pressing 'Play again' if needed,
+    and line the capture up with the phone screen -> region, or None."""
+    import mss
+    left, top, w, h = box
+    deadline = time.monotonic() + 20
+    with mss.mss() as sct:
+        while time.monotonic() < deadline and not stop.is_set():
+            img = np.array(sct.grab({"left": left, "top": top, "width": w, "height": h}))[:, :, :3]
+            unit = w / img.shape[1]             # points per pixel
+            button = find_play_again(img)
+            if button:
+                click((left + button[0] * unit, top + button[1] * unit))
+                time.sleep(1.5)
+                continue
+            found = find_screen(img)
+            if found:
+                fx, fy, fw, fh = found      # only a real game screen has the paddle
+                crop = img[fy:fy + fh, fx:fx + fw]
+                found = found if find_paddle(cv2.resize(
+                    crop, (WIDTH, round(fh * WIDTH / fw)), interpolation=cv2.INTER_AREA)) else None
+            if found:
+                x, y, fw, fh = (v * unit for v in found)
+                return round(left + x), round(top + y), round(fw), round(fh)
+            time.sleep(0.5)
+    return None
+
+
+@contextmanager
+def capturing(region):
+    """-> (capture function, frame size) for a screen region."""
+    import mss
+    left, top, w, h = region
+    size = (WIDTH, round(h * WIDTH / w))
+    box = {"left": left, "top": top, "width": w, "height": h}
+    with mss.mss() as sct:
+        stream = None
+        try:
+            from fastcapture import StreamCapture
+            stream = StreamCapture(region, size)
+            capture = stream.grab
+        except Exception as error:
+            print(f"Fast capture unavailable, using slow screenshots: {error!r}")
+
+            def capture():
+                return cv2.resize(np.array(sct.grab(box))[:, :, :3], size,
+                                  interpolation=cv2.INTER_AREA)
+        try:
+            yield capture, size
+        finally:
+            if stream:
+                stream.close()
+
+
+def save_film(film, path):
+    """Twelve frames leading up to a miss, side by side. Green = where we aimed."""
+    shots = []
+    for t, frame, finger in list(film)[::-4][:12][::-1]:
+        img = frame.copy()
+        cv2.line(img, (int(finger), img.shape[0] - 40), (int(finger), img.shape[0]),
+                 (0, 200, 0), 2)
+        cv2.putText(img, f"{t:.2f}", (10, img.shape[0] // 2), 0, 1, (0, 0, 0), 2)
+        shots.append(cv2.copyMakeBorder(img, 0, 0, 0, 4, cv2.BORDER_CONSTANT))
+    if shots:
+        rows = [np.hstack(shots[i:i + 6]) for i in range(0, len(shots), 6)]
+        width = max(r.shape[1] for r in rows)
+        rows = [cv2.copyMakeBorder(r, 0, 4, 0, width - r.shape[1], cv2.BORDER_CONSTANT)
+                for r in rows]
+        cv2.imwrite(str(path), np.vstack(rows))
 
 
 class App:
@@ -502,132 +742,35 @@ class App:
             self.message = "Select the game screen first."
 
     def play(self):
-        import mss
-        left, top, w, h = self.region
-        with mss.mss() as sct:
-            rough = np.array(sct.grab({"left": left, "top": top, "width": w, "height": h}))
-        found = find_screen(rough[:, :, :3])
-        aligned = "screen not auto-aligned"
-        if found:
-            unit = w / rough.shape[1]                  # points per pixel
-            left, top, w, h = (round(left + found[0] * unit), round(top + found[1] * unit),
-                               round(found[2] * unit), round(found[3] * unit))
-            aligned = "screen aligned"
-        region = (left, top, w, h)
-        print(f"Selected {self.region}, using {region} ({aligned})")
-        k = w / WIDTH                  # screen points per frame pixel
-        size = (WIDTH, round(h / k))
-        box = {"left": left, "top": top, "width": w, "height": h}
-        pos, frame, tracker, log = None, None, None, None
-        with mss.mss() as sct:
-            def screenshot():
-                return cv2.resize(np.array(sct.grab(box))[:, :, :3], size,
-                                  interpolation=cv2.INTER_AREA)
-            stream = None
-            try:
-                from fastcapture import StreamCapture
-                stream = StreamCapture(region, size)
-                capture, method = stream.grab, "fast capture"
-            except Exception as error:
-                print(f"Fast capture unavailable, using slow screenshots: {error!r}")
-                capture, method = screenshot, "SLOW capture, see Terminal"
-            try:
-                frame = capture()
-                paddle = find_paddle(frame)
-                if not paddle:
-                    self.message = "Can't see the paddle. Is the game open? See pong_debug.png"
-                    return
-                tracker = Tracker(WIDTH, size[1], paddle)
-                y = top + (paddle[1] + paddle[3] / 2) * k
-                pos = (left + tracker.target * k, y)
-                press(pos)             # grab the paddle and hold it
-                if TEST:
-                    reach = w * 0.3
-                    for dx in (-reach, reach, 0):
-                        end = (left + w / 2 + dx, y)
-                        glide(pos, end, step=6, delay=0.015)
-                        pos = end
-                        time.sleep(0.3)
-                    self.message = "Test done. Did the paddle go left, right, then centre?"
-                    return
-                tracker.last_seen = time.monotonic()
-                self.message = f"Playing ({method}, {aligned})..."
-                log = ["time,ball_x,ball_y,dir_x,dir_y,target,finger,paddle_x,grab_ms,detect_ms,paddle_width,floor,mouse,radius,region,step"]
-                follower = Follower()
-                film, frames, missed = deque(maxlen=60), 0, False
-                finger = tracker.target
-                before = start = time.monotonic()
-                while not self.stop.is_set():
-                    asked = time.monotonic()
-                    frame = capture()
-                    now = time.monotonic()
-                    measured = measure_paddle(frame, paddle, finger, tracker.pw)
-                    if measured:
-                        tracker.resize_paddle(measured[1])
-                    target = tracker.update(frame, now)
-                    detected = time.monotonic()
-                    limit = MAX_SPEED * min(now - before, 0.05)
-                    before = now
-                    move = float(np.clip(target - finger, -limit, limit))
-                    if abs(move) >= 0.5:
-                        finger += move
-                    aim = follower.update(now, finger, measured[0] if measured else None)
-                    end = (left + aim * k, y)
-                    if abs(end[0] - pos[0]) >= 0.5:
-                        glide(pos, end, step=40, delay=0.001)
-                        pos = end
-                    frames += 1
-                    if not missed:                  # keep the last moments for review
-                        film.append((now - start, frame, finger))
-                        missed = bool(tracker.ball) and (tracker.ball[2] > tracker.floor + 8
-                                                         or now - tracker.last_seen > 0.4)
-                        if missed:
-                            self.save_film(film)
-                    bx, by = tracker.ball[1:] if tracker.ball else (-1, -1)
-                    dx, dy = tracker.dir or (0, 0)
-                    log.append(f"{now - start:.3f},{bx:.1f},{by:.1f},{dx},{dy},{target:.0f},"
-                               f"{finger:.0f},{measured[0] if measured else -1:.0f},"
-                               f"{(now - asked) * 1000:.0f},{(detected - now) * 1000:.0f},"
-                               f"{tracker.pw:.0f},{tracker.floor:.0f},{aim:.0f},"
-                               f"{tracker.radius or 0:.0f},{w}x{h},{tracker.step() or 0:.1f}")
-                    if now - tracker.last_seen > LOST_AFTER:
-                        self.message = "Lost the ball (game over?). See pong_debug.png"
-                        return
-                    time.sleep(0.004)
-                self.message = "Stopped."
-            finally:
-                if pos:
-                    mouse("up", pos)
-                if stream:
-                    stream.close()
-                if log:
-                    LOG_FILE.write_text("\n".join(log))
-                if frame is not None:
-                    self.save_debug(frame, tracker)
+        region = prepare(self.region, self.stop)
+        if not region:
+            self.message = "Can't line up with the game. Is it open and fully selected?"
+            return
+        with capturing(region) as (capture, size):
+            if TEST:
+                self.sweep(capture, region, size)
+                return
+            self.message = "Playing..."
+            out = RUNS / time.strftime("manual-%Y%m%d-%H%M%S")
+            result = play_game(capture, region, size, self.stop, out)
+            self.message = f"{result['ended']}: {result['hits']} hits. Logs in runs/{out.name}"
 
-    def save_film(self, film):
-        """Twelve frames leading up to a miss, side by side. Green = where we aimed."""
-        shots = []
-        for t, frame, finger in list(film)[::-4][:12][::-1]:
-            img = frame.copy()
-            cv2.line(img, (int(finger), img.shape[0] - 40), (int(finger), img.shape[0]),
-                     (0, 200, 0), 2)
-            cv2.putText(img, f"{t:.2f}", (10, img.shape[0] // 2), 0, 1, (0, 0, 0), 2)
-            shots.append(cv2.copyMakeBorder(img, 0, 0, 0, 4, cv2.BORDER_CONSTANT))
-        if shots:
-            rows = [np.hstack(shots[i:i + 6]) for i in range(0, len(shots), 6)]
-            width = max(r.shape[1] for r in rows)
-            rows = [cv2.copyMakeBorder(r, 0, 4, 0, width - r.shape[1], cv2.BORDER_CONSTANT)
-                    for r in rows]
-            cv2.imwrite(str(FILM_FILE), np.vstack(rows))
-
-    def save_debug(self, frame, tracker):
-        img = frame.copy()
-        for x, y, w, h in objects(frame):
-            cv2.rectangle(img, (x, y), (x + w, y + h), (0, 0, 255), 1)
-        if tracker:
-            cv2.circle(img, (int(tracker.target), int(tracker.py)), 6, (255, 0, 0), -1)
-        cv2.imwrite(str(DEBUG_FILE), img)
+    def sweep(self, capture, region, size):
+        left, top, w, h = region
+        paddle = find_paddle(capture())
+        if not paddle:
+            self.message = "Can't see the paddle. Is the game open?"
+            return
+        y = top + (paddle[1] + paddle[3] / 2) * w / size[0]
+        pos = (left + w / 2, y)
+        press(pos)
+        for dx in (-w * 0.3, w * 0.3, 0):
+            end = (left + w / 2 + dx, y)
+            glide(pos, end, step=6, delay=0.015)
+            pos = end
+            time.sleep(0.3)
+        mouse("up", pos)
+        self.message = "Test done. Did the paddle go left, right, then centre?"
 
     def poll(self):
         for code, action in ((TOGGLE_KEY, self.toggle), (STOP_KEY, self.stop.set)):
