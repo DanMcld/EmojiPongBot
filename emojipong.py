@@ -22,7 +22,7 @@ LOST_AFTER = 2.0       # seconds without a moving ball = game over
 TEST = "--test" in sys.argv   # just sweep the paddle left and right
 # settings the trainer is allowed to tune
 DEFAULTS = {"aim": 0.0, "left": 0.0, "right": 0.0, "top": 0.0, "floor": 0.0,
-            "spread": 0.6, "deadband": 6.0, "max_speed": 4000.0, "lead": 0.25}
+            "spread": 0.6, "deadband": 6.0, "max_speed": 4000.0, "lead": 0.06}
 FEATURES = ["bias", "dir_x", "dir_y", "step", "ball_x", "ball_y", "dx_x", "width", "predicted"]
 tracker_width = WIDTH
 # measured walls (left, right, top, floor) for screens laid out differently from
@@ -260,7 +260,7 @@ class Tracker:
                  min(np.hypot(c[0] - a, c[1] - b) for a, b, _ in previous) > 1.0]
         if self.ball and t - self.ball[0] < 0.4:
             lt, lx, ly = self.ball
-            reach = 100 + 3500 * (t - lt)
+            reach = 150 + 8000 * (t - lt)
             moved = [c for c in moved if np.hypot(c[0] - lx, c[1] - ly) < reach
                      and abs(c[2] - self.radius) < 0.35 * self.radius]
             return min(moved, key=lambda c: np.hypot(c[0] - lx, c[1] - ly), default=None)
@@ -372,6 +372,25 @@ class Tracker:
         if len(near) >= 3:
             self.slope = float(sum(a for a, _ in near) / sum(b for _, b in near))
 
+    def follow(self, x, y):
+        """Run the game's rule on from the last sighting until it gets here, and
+        give the direction it is then heading (None if it never does). When the
+        ball is fast it can bounce twice between frames and land where a
+        straight move would have, so the two points alone can mislead."""
+        step = self.step()
+        if not step or step < 12 or not self.dir:
+            return None
+        (_, bx, by), (sx, sy) = self.ball, self.dir
+        low = self.floor + self.p["floor"] - step / 2
+        for n in range(1, 17):
+            sx, sy = self.turn(bx, by, sx, sy)
+            if sy > 0 and by >= low:
+                sy = -1                             # off the paddle
+            bx, by = bx + sx * step * self.slope, by + sy * step
+            if np.hypot(bx - x, by - y) <= 4 + 0.6 * n:
+                return self.turn(x, y, sx, -1 if sy > 0 and y >= low else sy)
+        return None
+
     def measure(self, x, y, dt):
         """Note the step size, and give the direction if this was a plain move."""
         if not self.ball:
@@ -415,19 +434,31 @@ class Tracker:
         the next, which moves the landing spot a lot. Try the close calls and
         put the paddle where it catches as many of them as possible."""
         # The ball keeps speeding up, so an average of past steps runs a little
-        # low. A quarter of a pixel decides which way it bounces at about 95 s,
-        # where seven steps almost exactly span the court.
+        # low: by about 0.06 pixels in the Android logs. Adding more than that
+        # tips close calls the wrong way. (An older learner.json may hold more.)
         if step > 25:
-            step += self.p["lead"]
+            step += min(self.p["lead"], 0.06)
         outcomes = []                               # (landing x, how likely)
+        # ball and wall are each only known to about half a pixel
+        spread = max(self.p["spread"], 0.6)
+        # Seen right on a side wall after moving towards it: it may not have
+        # turned yet, whatever direction was read, so let the walls below decide.
+        doubt = set()
+        if len(self.trail) > 1:
+            moved = x - self.trail[-2][0]
+            if moved > 0 and abs(x - self.right) < spread:
+                sx = 1
+                doubt.add("right")
+            elif moved < 0 and abs(x - self.left) < spread:
+                sx = -1
+                doubt.add("left")
 
         def close(wall):
-            """The wall, and half a pixel either side if nothing rules it out."""
+            """The wall, and a little either side if nothing rules it out."""
             line = getattr(self, wall) * (1 if wall == "right" else -1)
             tries = [(line, 4)]
-            spread = self.p["spread"]
             for other in (line - spread, line + spread):
-                if self.went[wall] - 0.5 <= other < self.turned[wall] + 0.5:
+                if wall in doubt or self.went[wall] - 0.5 <= other < self.turned[wall] + 0.5:
                     tries.append((other, 1))
             return [(v if wall == "right" else -v, w) for v, w in tries]
 
@@ -470,7 +501,8 @@ class Tracker:
         self.last_seen = t
         if self.ball and t - self.ball[0] < 0.4:
             dt = t - self.ball[0]
-            self.dir = self.measure(x, y, dt) or self.direction(*self.ball[1:], x, y, dt)
+            plain = self.measure(x, y, dt)          # also notes step and angle
+            self.dir = self.follow(x, y) or plain or self.direction(*self.ball[1:], x, y, dt)
         if not self.ball or t - self.ball[0] >= 0.4:
             self.trail = []
         self.ball = (t, x, y)
@@ -629,8 +661,8 @@ def play_game(capture, region, size, stop, out, params=None, model=None):
             measured = measure_paddle(frame, paddle, finger, tracker.pw)
             if measured:
                 tracker.resize_paddle(measured[1])
-            gone = (new and tracker.ball is not None
-                    and tracker.ball[2] > tracker.floor - 30)
+            gone = (new and tracker.ball is not None and
+                    (tracker.ball[2] > tracker.floor - 30 or (tracker.dir or (0, 0))[1] > 0))
             last = tracker.last_seen
             target = tracker.update(frame, now) if new else tracker.target
             # nothing seen for a while after the ball was right at the bottom

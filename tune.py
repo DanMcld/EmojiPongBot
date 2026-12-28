@@ -19,7 +19,7 @@ import emojipong as pong
 
 # setting: (first change to try, lowest, highest)
 PREDICTION = {"left": (1.5, -6, 6), "right": (1.5, -6, 6), "top": (2, -8, 8),
-              "floor": (3, -10, 10), "spread": (0.4, 0, 2.5), "lead": (0.08, 0, 0.5)}
+              "floor": (3, -10, 10), "spread": (0.6, 0.6, 2.5), "lead": (0.06, 0, 0.06)}
 GAMES_USED = 12         # the longest games: they hold the fast, difficult bounces
 EARLY = 0.12            # the aim must be right this many seconds before landing
 
