@@ -1,8 +1,10 @@
 # Emoji Pong autoplayer
 
-Plays the **Instagram emoji paddle game**. It watches the ball, predicts where it will land (including wall bounces), drags the paddle there and learns from the games it plays.
-On android, the peak seems to be around ~300, around which point the game breaks and the ball goes off screen.
+Plays the **Instagram emoji paddle game**. It watches the emoji, predicts where it will land (including wall bounces), drags the paddle there and learns from the games it plays.
+On android, the peak seems to be around ~300, around which point the game breaks and the emoji goes off screen.
 This limitation doesn't exist on iPhone, but I haven't found a good way to simulate iPhone instagram other than using iPhone mirroring (which introduces latency and makes scores of over ~100 almost impossible)
+
+- Another note - the rules are different on android vs iOS; on iOS the paddle shrinks over time, but the angle is always a constant 45 degrees, whereas on android the paddle remains a fixed size but the emoji spawns with a random angle at the start (which then remains for the duration of the round)
 
 It works with:
 
